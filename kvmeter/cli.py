@@ -1,0 +1,246 @@
+"""Command-line interface for kvmeter."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Sequence
+
+from .core import (
+    GPU_PROFILES,
+    KV_BYTES,
+    QUANT_BITS,
+    BudgetResult,
+    ModelSpec,
+    estimate_budget,
+    format_launch_command,
+    solve_max_context,
+)
+from .inspectors import inspect_config_json, inspect_gguf
+from .presets import MODEL_PRESETS, get_model_preset
+
+
+def _add_common_args(p: argparse.ArgumentParser, require_model_or_params: bool = True) -> None:
+    if require_model_or_params:
+        p.add_argument("--model", default=None, help="Built-in model preset (see `kvmeter presets`).")
+        p.add_argument("--params-b", type=float, default=None, help="Total parameters in billions.")
+        p.add_argument("--layers", type=int, default=None, help="Number of transformer layers.")
+        p.add_argument("--arch", choices=["gqa", "mha", "mla", "swa", "hybrid"], default="gqa")
+        p.add_argument("--kv-heads", type=int, default=8)
+        p.add_argument("--head-dim", type=int, default=128)
+        p.add_argument("--v-head-dim", type=int, default=None)
+        p.add_argument("--kv-lora-rank", type=int, default=512)
+        p.add_argument("--rope-dim", type=int, default=64)
+        p.add_argument("--sliding-window", type=int, default=None)
+        p.add_argument("--full-attn-layers", type=int, default=None)
+        p.add_argument("--swa-layers", type=int, default=0)
+        p.add_argument("--linear-attn-layers", type=int, default=0)
+        p.add_argument("--active-params-b", type=float, default=None)
+    p.add_argument("--quant", choices=sorted(QUANT_BITS), default="q4_k_m")
+    p.add_argument("--kv-k", "--kv-dtype", dest="kv_k", choices=sorted(KV_BYTES), default="fp16",
+                   help="Key cache dtype (or unified KV dtype if --kv-v is omitted).")
+    p.add_argument("--kv-v", choices=sorted(KV_BYTES), default=None,
+                   help="Optional asymmetric Value cache dtype (e.g. --kv-k q8_0 --kv-v q4_0).")
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--profile", choices=sorted(GPU_PROFILES), default="rtx4060-8gb")
+    p.add_argument("--vram-gb", type=float, default=None)
+    p.add_argument("--overhead-gb", type=float, default=None)
+    p.add_argument("--gpu-layers", type=int, default=None)
+    p.add_argument("--moe-offload", action="store_true",
+                   help="Offload routed MoE experts to system RAM while keeping attention/shared weights in VRAM.")
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+
+
+def _spec_from_args(args: argparse.Namespace) -> ModelSpec:
+    if args.model:
+        return get_model_preset(args.model)
+    if args.params_b is None or args.layers is None:
+        raise SystemExit("error: provide either --model <preset> or both --params-b and --layers.")
+    return ModelSpec(
+        name=f"custom-{args.params_b:g}b",
+        params_b=args.params_b,
+        layers=args.layers,
+        arch=args.arch,
+        kv_heads=args.kv_heads,
+        head_dim=args.head_dim,
+        v_head_dim=args.v_head_dim,
+        kv_lora_rank=args.kv_lora_rank,
+        rope_dim=args.rope_dim,
+        sliding_window=args.sliding_window,
+        full_attn_layers=args.full_attn_layers,
+        swa_layers=args.swa_layers,
+        linear_attn_layers=args.linear_attn_layers,
+        active_params_b=args.active_params_b,
+    )
+
+
+def _render_bar(used: float, limit: float, width: int = 24) -> str:
+    ratio = 0.0 if limit <= 0 else min(1.0, max(0.0, used / limit))
+    filled = int(round(ratio * width))
+    return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
+
+
+def _format_human_budget(res: BudgetResult, cmd_runtime: str | None = None, model_ref: str = "") -> str:
+    status = "FITS" if res.fits else "OOM"
+    kv_label = res.kv_k_dtype if res.kv_k_dtype == res.kv_v_dtype else f"K:{res.kv_k_dtype}/V:{res.kv_v_dtype}"
+    bar = _render_bar(res.total_vram_gib, res.vram_limit_gib)
+    lines = [
+        f"kvmeter | {res.model} ({res.arch.upper()}, {res.quant}, KV {kv_label}) @ {res.ctx:,} ctx",
+        f"  GPU Profile : {res.profile} ({res.vram_limit_gib:.2f} GiB)",
+        f"  VRAM Usage  : {bar} {res.total_vram_gib:.2f} / {res.vram_limit_gib:.2f} GiB ({res.utilization_pct:.1f}%) -> {status}",
+        f"  Breakdown   : weights={res.weights_gpu_gib:.2f} GiB | kv={res.kv_cache_gib:.2f} GiB | linear={res.linear_state_gib:.2f} GiB | overhead={res.overhead_gib:.2f} GiB",
+        f"  Headroom    : {res.headroom_gib:+.2f} GiB (gpu_layers={res.gpu_layers}/{res.layers}, recommended -ngl {res.recommended_ngl})",
+    ]
+    if res.weights_ram_gib > 0:
+        lines.append(f"  System RAM  : {res.weights_ram_gib:.2f} GiB offloaded weights")
+    if cmd_runtime:
+        lines.append(f"  Launch Cmd  : {format_launch_command(res, runtime=cmd_runtime, model_ref=model_ref)}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="kvmeter",
+        description="Zero-dependency LLM VRAM & KV-cache planner with offline GGUF header inspection.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_fit = sub.add_parser("fit", help="Estimate VRAM/RAM usage for a model and context length.")
+    _add_common_args(p_fit)
+    p_fit.add_argument("--ctx", type=int, default=32768, help="Context length in tokens.")
+    p_fit.add_argument("--cmd", choices=["llama", "vllm"], default=None, help="Also emit a safe launch command.")
+
+    p_max = sub.add_parser("max-ctx", help="Solve the maximum safe context length that fits in VRAM.")
+    _add_common_args(p_max)
+    p_max.add_argument("--max-search-ctx", type=int, default=1_048_576)
+    p_max.add_argument("--step", type=int, default=512)
+    p_max.add_argument("--cmd", choices=["llama", "vllm"], default=None)
+
+    p_ins = sub.add_parser("inspect", help="Inspect a local .gguf file or HuggingFace config.json offline.")
+    p_ins.add_argument("path", help="Path to a local .gguf file or config.json.")
+    _add_common_args(p_ins, require_model_or_params=False)
+    p_ins.add_argument("--ctx", type=int, default=32768)
+    p_ins.add_argument("--params-b", type=float, default=None, help="Optional parameter count override for config.json.")
+    p_ins.add_argument("--cmd", choices=["llama", "vllm"], default=None)
+
+    p_pre = sub.add_parser("presets", help="List built-in model presets and GPU profiles.")
+    p_pre.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    if args.command == "presets":
+        if args.json:
+            print(json.dumps({
+                "models": sorted(MODEL_PRESETS.keys()),
+                "gpus": GPU_PROFILES,
+            }, indent=2))
+            return 0
+        print("Built-in Models:")
+        for key, spec in MODEL_PRESETS.items():
+            moe_tag = f", active={spec.active_params_b:g}B" if spec.active_params_b else ""
+            print(f"  - {key:<18} {spec.arch.upper():<6} {spec.params_b:g}B ({spec.layers}L{moe_tag})")
+        print("\nGPU Profiles:")
+        for key, prof in GPU_PROFILES.items():
+            print(f"  - {key:<14} {prof['vram_gb']:g} GiB (overhead {prof['overhead_gb']:g} GiB)")
+        return 0
+
+    if args.command == "fit":
+        spec = _spec_from_args(args)
+        res = estimate_budget(
+            spec,
+            quant=args.quant,
+            ctx=args.ctx,
+            kv_k_dtype=args.kv_k,
+            kv_v_dtype=args.kv_v,
+            batch_size=args.batch_size,
+            profile=args.profile,
+            vram_gb=args.vram_gb,
+            overhead_gb=args.overhead_gb,
+            gpu_layers=args.gpu_layers,
+            moe_offload=args.moe_offload,
+        )
+        if args.json:
+            payload = res.to_dict()
+            if args.cmd:
+                payload["launch_command"] = format_launch_command(res, runtime=args.cmd)
+            print(json.dumps(payload, indent=2))
+        else:
+            print(_format_human_budget(res, cmd_runtime=args.cmd))
+        return 0 if res.fits else 1
+
+    if args.command == "max-ctx":
+        spec = _spec_from_args(args)
+        out = solve_max_context(
+            spec,
+            quant=args.quant,
+            kv_k_dtype=args.kv_k,
+            kv_v_dtype=args.kv_v,
+            batch_size=args.batch_size,
+            profile=args.profile,
+            vram_gb=args.vram_gb,
+            overhead_gb=args.overhead_gb,
+            gpu_layers=args.gpu_layers,
+            moe_offload=args.moe_offload,
+            max_search_ctx=args.max_search_ctx,
+            step=args.step,
+        )
+        if args.json:
+            print(json.dumps(out, indent=2))
+            return 0 if out["fits_minimum"] else 1
+        if not out["fits_minimum"]:
+            print(f"OOM even at minimum context ({args.step} tokens). Try --moe-offload or lower --quant.")
+            return 1
+        cap_note = " (search cap)" if out.get("capped_at_search_limit") else ""
+        print(f"Max safe context: {out['max_ctx']:,} tokens{cap_note}")
+        res = estimate_budget(
+            spec,
+            quant=args.quant,
+            ctx=out["max_ctx"],
+            kv_k_dtype=args.kv_k,
+            kv_v_dtype=args.kv_v,
+            batch_size=args.batch_size,
+            profile=args.profile,
+            vram_gb=args.vram_gb,
+            overhead_gb=args.overhead_gb,
+            gpu_layers=args.gpu_layers,
+            moe_offload=args.moe_offload,
+        )
+        print(_format_human_budget(res, cmd_runtime=args.cmd))
+        return 0
+
+    if args.command == "inspect":
+        target = Path(args.path)
+        if target.suffix.lower() == ".gguf":
+            spec, info = inspect_gguf(target)
+            quant = info["quant_guess"]
+        else:
+            spec, info = inspect_config_json(target, params_b=args.params_b)
+            quant = args.quant
+        res = estimate_budget(
+            spec,
+            quant=quant,
+            ctx=args.ctx,
+            kv_k_dtype=args.kv_k,
+            kv_v_dtype=args.kv_v,
+            batch_size=args.batch_size,
+            profile=args.profile,
+            vram_gb=args.vram_gb,
+            overhead_gb=args.overhead_gb,
+            gpu_layers=args.gpu_layers,
+            moe_offload=args.moe_offload,
+        )
+        if args.json:
+            payload = {"inspected": info, "budget": res.to_dict()}
+            if args.cmd:
+                payload["launch_command"] = format_launch_command(res, runtime=args.cmd, model_ref=target.name)
+            print(json.dumps(payload, indent=2))
+        else:
+            print(_format_human_budget(res, cmd_runtime=args.cmd, model_ref=target.name))
+        return 0 if res.fits else 1
+
+    return 2

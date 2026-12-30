@@ -82,8 +82,8 @@ class KvMeterCoreTests(unittest.TestCase):
         r_mla = estimate_budget(mla, ctx=131072, kv_k_dtype="fp16")
         self.assertLess(r_mla.kv_cache_gib, r_gqa.kv_cache_gib)
 
-    def test_moe_offload_fits_35b_hybrid_on_8gb_gpu(self) -> None:
-        spec = get_model_preset("hybrid-35b-a3b")
+    def test_moe_offload_fits_qwen35_35b_hybrid_on_8gb_gpu(self) -> None:
+        spec = get_model_preset("qwen3.5-35b-a3b")
         no_offload = estimate_budget(spec, quant="q4_k_m", ctx=65536, kv_k_dtype="q8_0", profile="rtx4060-8gb", moe_offload=False)
         with_offload = estimate_budget(spec, quant="q4_k_m", ctx=65536, kv_k_dtype="q8_0", profile="rtx4060-8gb", moe_offload=True)
         self.assertFalse(no_offload.fits)
@@ -94,19 +94,46 @@ class KvMeterCoreTests(unittest.TestCase):
 
     def test_solve_max_context_binary_search(self) -> None:
         spec = get_model_preset("qwen2.5-7b")
-        out = solve_max_context(spec, quant="q4_k_m", kv_k_dtype="q8_0", kv_v_dtype="q4_0", profile="rtx4060-8gb")
+        out = solve_max_context(spec, quant="q4_k_m", kv_k_dtype="fp16", kv_v_dtype="fp16", profile="rtx4060-8gb")
         self.assertTrue(out["fits_minimum"])
         self.assertGreater(out["max_ctx"], 32768)
+        self.assertLess(out["max_ctx"], 131072)
+        self.assertFalse(out["capped_at_model_limit"])
         # Next step up should overflow
         next_res = estimate_budget(
             spec,
             quant="q4_k_m",
             ctx=out["max_ctx"] + 512,
-            kv_k_dtype="q8_0",
-            kv_v_dtype="q4_0",
+            kv_k_dtype="fp16",
+            kv_v_dtype="fp16",
             profile="rtx4060-8gb",
         )
         self.assertFalse(next_res.fits)
+
+    def test_solve_max_context_respects_model_native_limit_by_default(self) -> None:
+        spec = get_model_preset("qwen3.5-35b-a3b")
+        capped = solve_max_context(
+            spec,
+            quant="q4_k_m",
+            kv_k_dtype="q8_0",
+            profile="rtx4060-8gb",
+            moe_offload=True,
+        )
+        self.assertTrue(capped["fits_minimum"])
+        self.assertEqual(capped["max_ctx"], 262144)
+        self.assertTrue(capped["capped_at_model_limit"])
+        self.assertFalse(capped["capped_at_search_limit"])
+
+        unbounded = solve_max_context(
+            spec,
+            quant="q4_k_m",
+            kv_k_dtype="q8_0",
+            profile="rtx4060-8gb",
+            moe_offload=True,
+            respect_model_limit=False,
+        )
+        self.assertGreater(unbounded["max_ctx"], 262144)
+        self.assertFalse(unbounded["capped_at_model_limit"])
 
 
 class KvMeterInspectorTests(unittest.TestCase):
@@ -123,6 +150,7 @@ class KvMeterInspectorTests(unittest.TestCase):
                     ("general.file_type", 4, struct.pack("<I", 15)),
                     ("general.parameter_count", 10, struct.pack("<Q", 35_000_000_000)),
                     ("qwen3next.block_count", 4, struct.pack("<I", 4)),
+                    ("qwen3next.context_length", 4, struct.pack("<I", 262144)),
                     ("qwen3next.embedding_length", 4, struct.pack("<I", 2048)),
                     ("qwen3next.attention.head_count", 4, struct.pack("<I", 16)),
                     ("qwen3next.attention.head_count_kv", 9, kv_heads_array),
@@ -138,6 +166,7 @@ class KvMeterInspectorTests(unittest.TestCase):
             self.assertEqual(spec.linear_attn_layers, 3)
             self.assertEqual(spec.kv_heads, 4)
             self.assertEqual(spec.num_experts, 128)
+            self.assertEqual(spec.max_context_length, 262144)
             self.assertIsNotNone(spec.active_params_b)
 
     def test_inspect_hf_config_json_hybrid_swa(self) -> None:
@@ -153,6 +182,7 @@ class KvMeterInspectorTests(unittest.TestCase):
                     "num_key_value_heads": 4,
                     "head_dim": 128,
                     "sliding_window": 1024,
+                    "max_position_embeddings": 131072,
                     "layer_types": [
                         "sliding_attention",
                         "sliding_attention",
@@ -170,6 +200,7 @@ class KvMeterInspectorTests(unittest.TestCase):
             self.assertEqual(spec.swa_layers, 5)
             self.assertEqual(spec.full_attn_layers, 1)
             self.assertEqual(spec.sliding_window, 1024)
+            self.assertEqual(spec.max_context_length, 131072)
 
 
 class KvMeterCliTests(unittest.TestCase):
@@ -182,13 +213,34 @@ class KvMeterCliTests(unittest.TestCase):
         self.assertTrue(data["fits"])
         self.assertIn("-ctk q8_0 -ctv q4_0", data["launch_command"])
 
-    def test_cli_max_ctx_json(self) -> None:
+    def test_cli_max_ctx_json_caps_at_model_limit_and_allows_override(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = main(["max-ctx", "--model", "gemma-3-12b", "--profile", "rtx4090-24gb", "--json"])
         self.assertEqual(rc, 0)
         data = json.loads(buf.getvalue())
-        self.assertGreater(data["max_ctx"], 65536)
+        self.assertEqual(data["max_ctx"], 131072)
+        self.assertTrue(data["capped_at_model_limit"])
+
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = main(["max-ctx", "--model", "gemma-3-12b", "--profile", "rtx4090-24gb", "--ignore-model-ctx", "--json"])
+        self.assertEqual(rc2, 0)
+        data2 = json.loads(buf2.getvalue())
+        self.assertGreater(data2["max_ctx"], 131072)
+
+    def test_cli_heuristic_overrides(self) -> None:
+        buf1 = io.StringIO()
+        with redirect_stdout(buf1):
+            rc1 = main(["fit", "--model", "qwen3.5-35b-a3b", "--ctx", "65536", "--kv-k", "q8_0", "--moe-offload", "--linear-state-mb", "4.0", "--json"])
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = main(["fit", "--model", "qwen3.5-35b-a3b", "--ctx", "65536", "--kv-k", "q8_0", "--moe-offload", "--linear-state-mb", "16.0", "--json"])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        d1 = json.loads(buf1.getvalue())
+        d2 = json.loads(buf2.getvalue())
+        self.assertGreater(d2["linear_state_gib"], d1["linear_state_gib"])
 
 
 if __name__ == "__main__":

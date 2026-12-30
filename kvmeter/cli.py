@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 from typing import Sequence
@@ -37,6 +38,14 @@ def _add_common_args(p: argparse.ArgumentParser, require_model_or_params: bool =
         p.add_argument("--swa-layers", type=int, default=0)
         p.add_argument("--linear-attn-layers", type=int, default=0)
         p.add_argument("--active-params-b", type=float, default=None)
+        p.add_argument("--max-ctx", type=int, default=None,
+                       help="Optional native training context length cap for custom models.")
+    p.add_argument("--linear-state-mb", type=float, default=None,
+                   help="Override recurrent state size in MB per linear/DeltaNet/Mamba layer (default: 4.0).")
+    p.add_argument("--non-layer-frac", type=float, default=0.06,
+                   help="Heuristic fraction of weights reserved for embeddings + lm_head (default: 0.06).")
+    p.add_argument("--moe-resident-mult", type=float, default=1.15,
+                   help="Heuristic multiplier for MoE GPU-resident weight share active*mult/total (default: 1.15).")
     p.add_argument("--quant", choices=sorted(QUANT_BITS), default="q4_k_m")
     p.add_argument("--kv-k", "--kv-dtype", dest="kv_k", choices=sorted(KV_BYTES), default="fp16",
                    help="Key cache dtype (or unified KV dtype if --kv-v is omitted).")
@@ -52,12 +61,20 @@ def _add_common_args(p: argparse.ArgumentParser, require_model_or_params: bool =
     p.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
 
+def _apply_spec_overrides(spec: ModelSpec, args: argparse.Namespace) -> ModelSpec:
+    if args.linear_state_mb is not None:
+        spec = replace(spec, linear_state_mb_per_layer=args.linear_state_mb)
+    if getattr(args, "max_ctx", None) is not None:
+        spec = replace(spec, max_context_length=args.max_ctx)
+    return spec
+
+
 def _spec_from_args(args: argparse.Namespace) -> ModelSpec:
     if args.model:
-        return get_model_preset(args.model)
+        return _apply_spec_overrides(get_model_preset(args.model), args)
     if args.params_b is None or args.layers is None:
         raise SystemExit("error: provide either --model <preset> or both --params-b and --layers.")
-    return ModelSpec(
+    spec = ModelSpec(
         name=f"custom-{args.params_b:g}b",
         params_b=args.params_b,
         layers=args.layers,
@@ -72,7 +89,9 @@ def _spec_from_args(args: argparse.Namespace) -> ModelSpec:
         swa_layers=args.swa_layers,
         linear_attn_layers=args.linear_attn_layers,
         active_params_b=args.active_params_b,
+        max_context_length=args.max_ctx,
     )
+    return _apply_spec_overrides(spec, args)
 
 
 def _render_bar(used: float, limit: float, width: int = 24) -> str:
@@ -81,7 +100,12 @@ def _render_bar(used: float, limit: float, width: int = 24) -> str:
     return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
 
 
-def _format_human_budget(res: BudgetResult, cmd_runtime: str | None = None, model_ref: str = "") -> str:
+def _format_human_budget(
+    res: BudgetResult,
+    cmd_runtime: str | None = None,
+    model_ref: str = "",
+    model_max_ctx: int | None = None,
+) -> str:
     status = "FITS" if res.fits else "OOM"
     kv_label = res.kv_k_dtype if res.kv_k_dtype == res.kv_v_dtype else f"K:{res.kv_k_dtype}/V:{res.kv_v_dtype}"
     bar = _render_bar(res.total_vram_gib, res.vram_limit_gib)
@@ -92,6 +116,8 @@ def _format_human_budget(res: BudgetResult, cmd_runtime: str | None = None, mode
         f"  Breakdown   : weights={res.weights_gpu_gib:.2f} GiB | kv={res.kv_cache_gib:.2f} GiB | linear={res.linear_state_gib:.2f} GiB | overhead={res.overhead_gib:.2f} GiB",
         f"  Headroom    : {res.headroom_gib:+.2f} GiB (gpu_layers={res.gpu_layers}/{res.layers}, recommended -ngl {res.recommended_ngl})",
     ]
+    if model_max_ctx is not None and res.ctx > model_max_ctx:
+        lines.append(f"  Warning     : requested ctx ({res.ctx:,}) exceeds model native context limit ({model_max_ctx:,})")
     if res.weights_ram_gib > 0:
         lines.append(f"  System RAM  : {res.weights_ram_gib:.2f} GiB offloaded weights")
     if cmd_runtime:
@@ -115,6 +141,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(p_max)
     p_max.add_argument("--max-search-ctx", type=int, default=1_048_576)
     p_max.add_argument("--step", type=int, default=512)
+    p_max.add_argument("--ignore-model-ctx", action="store_true",
+                       help="Do not cap max-ctx at the model's native training context length (e.g. for YaRN/RoPE scaling).")
     p_max.add_argument("--cmd", choices=["llama", "vllm"], default=None)
 
     p_ins = sub.add_parser("inspect", help="Inspect a local .gguf file or HuggingFace config.json offline.")
@@ -143,7 +171,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Built-in Models:")
         for key, spec in MODEL_PRESETS.items():
             moe_tag = f", active={spec.active_params_b:g}B" if spec.active_params_b else ""
-            print(f"  - {key:<18} {spec.arch.upper():<6} {spec.params_b:g}B ({spec.layers}L{moe_tag})")
+            ctx_tag = f", max_ctx={spec.max_context_length:,}" if spec.max_context_length else ""
+            print(f"  - {key:<18} {spec.arch.upper():<6} {spec.params_b:g}B ({spec.layers}L{moe_tag}{ctx_tag})")
         print("\nGPU Profiles:")
         for key, prof in GPU_PROFILES.items():
             print(f"  - {key:<14} {prof['vram_gb']:g} GiB (overhead {prof['overhead_gb']:g} GiB)")
@@ -163,14 +192,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             overhead_gb=args.overhead_gb,
             gpu_layers=args.gpu_layers,
             moe_offload=args.moe_offload,
+            non_layer_fraction=args.non_layer_frac,
+            moe_resident_mult=args.moe_resident_mult,
         )
         if args.json:
             payload = res.to_dict()
+            if spec.max_context_length is not None:
+                payload["model_max_ctx"] = spec.max_context_length
             if args.cmd:
                 payload["launch_command"] = format_launch_command(res, runtime=args.cmd)
             print(json.dumps(payload, indent=2))
         else:
-            print(_format_human_budget(res, cmd_runtime=args.cmd))
+            print(_format_human_budget(res, cmd_runtime=args.cmd, model_max_ctx=spec.max_context_length))
         return 0 if res.fits else 1
 
     if args.command == "max-ctx":
@@ -186,8 +219,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             overhead_gb=args.overhead_gb,
             gpu_layers=args.gpu_layers,
             moe_offload=args.moe_offload,
+            non_layer_fraction=args.non_layer_frac,
+            moe_resident_mult=args.moe_resident_mult,
             max_search_ctx=args.max_search_ctx,
             step=args.step,
+            respect_model_limit=not args.ignore_model_ctx,
         )
         if args.json:
             print(json.dumps(out, indent=2))
@@ -195,7 +231,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not out["fits_minimum"]:
             print(f"OOM even at minimum context ({args.step} tokens). Try --moe-offload or lower --quant.")
             return 1
-        cap_note = " (search cap)" if out.get("capped_at_search_limit") else ""
+        cap_note = ""
+        if out.get("capped_at_model_limit"):
+            cap_note = " (model native limit)"
+        elif out.get("capped_at_search_limit"):
+            cap_note = " (search cap)"
         print(f"Max safe context: {out['max_ctx']:,} tokens{cap_note}")
         res = estimate_budget(
             spec,
@@ -209,8 +249,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             overhead_gb=args.overhead_gb,
             gpu_layers=args.gpu_layers,
             moe_offload=args.moe_offload,
+            non_layer_fraction=args.non_layer_frac,
+            moe_resident_mult=args.moe_resident_mult,
         )
-        print(_format_human_budget(res, cmd_runtime=args.cmd))
+        print(_format_human_budget(res, cmd_runtime=args.cmd, model_max_ctx=spec.max_context_length))
         return 0
 
     if args.command == "inspect":
@@ -221,6 +263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             spec, info = inspect_config_json(target, params_b=args.params_b)
             quant = args.quant
+        spec = _apply_spec_overrides(spec, args)
         res = estimate_budget(
             spec,
             quant=quant,
@@ -233,14 +276,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             overhead_gb=args.overhead_gb,
             gpu_layers=args.gpu_layers,
             moe_offload=args.moe_offload,
+            non_layer_fraction=args.non_layer_frac,
+            moe_resident_mult=args.moe_resident_mult,
         )
         if args.json:
             payload = {"inspected": info, "budget": res.to_dict()}
+            if spec.max_context_length is not None:
+                payload["model_max_ctx"] = spec.max_context_length
             if args.cmd:
                 payload["launch_command"] = format_launch_command(res, runtime=args.cmd, model_ref=target.name)
             print(json.dumps(payload, indent=2))
         else:
-            print(_format_human_budget(res, cmd_runtime=args.cmd, model_ref=target.name))
+            print(_format_human_budget(res, cmd_runtime=args.cmd, model_ref=target.name, model_max_ctx=spec.max_context_length))
         return 0 if res.fits else 1
 
     return 2

@@ -162,6 +162,9 @@ def inspect_gguf(path: str | Path) -> tuple[ModelSpec, dict[str, Any]]:
     if num_experts > 1 and experts_used > 0:
         active_params_b = round(params_b * (0.12 + 0.88 * (experts_used / num_experts)), 2)
 
+    context_length_train = meta.get(f"{arch_prefix}.context_length")
+    max_ctx = int(context_length_train) if isinstance(context_length_train, (int, float)) and context_length_train > 0 else None
+
     spec = ModelSpec(
         name=name,
         params_b=params_b,
@@ -177,6 +180,7 @@ def inspect_gguf(path: str | Path) -> tuple[ModelSpec, dict[str, Any]]:
         linear_attn_layers=linear_layers,
         active_params_b=active_params_b,
         num_experts=num_experts,
+        max_context_length=max_ctx,
         weight_file_gib=file_gib if file_gib > 0.01 else None,
     )
     info = {
@@ -242,6 +246,9 @@ def inspect_config_json(path: str | Path, params_b: float | None = None) -> tupl
     if num_experts > 1 and experts_used > 0:
         active_params_b = round(params_b * (0.12 + 0.88 * (experts_used / num_experts)), 2)
 
+    max_pos = text_cfg.get("max_position_embeddings")
+    max_ctx = int(max_pos) if isinstance(max_pos, (int, float)) and max_pos > 0 else None
+
     spec = ModelSpec(
         name=str(cfg.get("_name_or_path", p.parent.name or model_type)),
         params_b=float(params_b),
@@ -258,6 +265,7 @@ def inspect_config_json(path: str | Path, params_b: float | None = None) -> tupl
         linear_attn_layers=linear_layers,
         active_params_b=active_params_b,
         num_experts=num_experts,
+        max_context_length=max_ctx,
     )
     info = {
         "source": str(p),

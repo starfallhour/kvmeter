@@ -73,6 +73,8 @@ class ModelSpec:
     # MoE parameters (optional)
     active_params_b: float | None = None
     num_experts: int = 0
+    # Native trained context length (optional; used to cap max-ctx by default)
+    max_context_length: int | None = None
     # Exact file size override (e.g. from local GGUF file)
     weight_file_gib: float | None = None
 
@@ -183,10 +185,16 @@ def estimate_budget(
     overhead_gb: float | None = None,
     gpu_layers: int | None = None,
     moe_offload: bool = False,
+    non_layer_fraction: float = 0.06,
+    moe_resident_mult: float = 1.15,
 ) -> BudgetResult:
     """Estimate VRAM & RAM usage for weights, KV cache, linear states, and runtime overhead."""
     if spec.params_b <= 0 or spec.layers <= 0 or ctx <= 0 or batch_size <= 0:
         raise ValueError("params_b, layers, ctx, and batch_size must be positive.")
+    if not (0.0 <= non_layer_fraction < 1.0):
+        raise ValueError("non_layer_fraction must be in [0.0, 1.0).")
+    if moe_resident_mult <= 0:
+        raise ValueError("moe_resident_mult must be positive.")
 
     q_key = quant.lower()
     if q_key not in QUANT_BITS:
@@ -211,18 +219,18 @@ def estimate_budget(
         weight_bytes = (spec.params_b * 1e9 * QUANT_BITS[q_key]) / 8.0
         weights_total_gib = weight_bytes / GIB
 
-    # Reserve ~6% for embeddings + lm_head (usually resident in GPU or host depending on offload)
-    layer_fraction = 0.94
-    non_layer_gib = weights_total_gib * (1.0 - layer_fraction)
+    # Reserve heuristic fraction (default 6%) for embeddings + lm_head
+    layer_fraction = 1.0 - non_layer_fraction
+    non_layer_gib = weights_total_gib * non_layer_fraction
     per_layer_gib = (weights_total_gib * layer_fraction) / spec.layers
 
     # MoE expert offloading: keep attention + shared weights on GPU, offload routed experts to RAM
     if moe_offload and spec.active_params_b and spec.active_params_b < spec.params_b:
-        # Attention + shared/embedding footprint is roughly proportional to active_params * 1.15
-        gpu_resident_ratio = min(1.0, (spec.active_params_b * 1.15) / spec.params_b)
+        # Heuristic: attention + shared/embedding footprint ~ active_params * moe_resident_mult
+        gpu_resident_ratio = min(1.0, (spec.active_params_b * moe_resident_mult) / spec.params_b)
         eff_total_gpu_weights = weights_total_gib * gpu_resident_ratio
         eff_per_layer_gib = (eff_total_gpu_weights * layer_fraction) / spec.layers
-        eff_non_layer_gib = eff_total_gpu_weights * (1.0 - layer_fraction)
+        eff_non_layer_gib = eff_total_gpu_weights * non_layer_fraction
     else:
         eff_total_gpu_weights = weights_total_gib
         eff_per_layer_gib = per_layer_gib
@@ -294,70 +302,62 @@ def solve_max_context(
     overhead_gb: float | None = None,
     gpu_layers: int | None = None,
     moe_offload: bool = False,
+    non_layer_fraction: float = 0.06,
+    moe_resident_mult: float = 1.15,
     max_search_ctx: int = 1_048_576,
     step: int = 512,
+    respect_model_limit: bool = True,
 ) -> dict[str, Any]:
     """Binary-search the maximum context length that fits within the VRAM budget."""
-    low_probe = estimate_budget(
-        spec,
-        quant=quant,
-        ctx=step,
-        kv_k_dtype=kv_k_dtype,
-        kv_v_dtype=kv_v_dtype,
-        batch_size=batch_size,
-        profile=profile,
-        vram_gb=vram_gb,
-        overhead_gb=overhead_gb,
-        gpu_layers=gpu_layers,
-        moe_offload=moe_offload,
-    )
+    model_limit = spec.max_context_length if (respect_model_limit and spec.max_context_length) else None
+    effective_cap = min(max_search_ctx, model_limit) if model_limit is not None else max_search_ctx
+    min_ctx = min(step, effective_cap)
+
+    common_kwargs: dict[str, Any] = {
+        "quant": quant,
+        "kv_k_dtype": kv_k_dtype,
+        "kv_v_dtype": kv_v_dtype,
+        "batch_size": batch_size,
+        "profile": profile,
+        "vram_gb": vram_gb,
+        "overhead_gb": overhead_gb,
+        "gpu_layers": gpu_layers,
+        "moe_offload": moe_offload,
+        "non_layer_fraction": non_layer_fraction,
+        "moe_resident_mult": moe_resident_mult,
+    }
+
+    low_probe = estimate_budget(spec, ctx=min_ctx, **common_kwargs)
     if not low_probe.fits:
         return {
             "fits_minimum": False,
             "max_ctx": 0,
+            "model_max_ctx": spec.max_context_length,
+            "capped_at_model_limit": False,
+            "capped_at_search_limit": False,
             "budget": low_probe.to_dict(),
         }
 
-    # Check if upper bound already fits (e.g. pure SWA or huge VRAM)
-    high_probe = estimate_budget(
-        spec,
-        quant=quant,
-        ctx=max_search_ctx,
-        kv_k_dtype=kv_k_dtype,
-        kv_v_dtype=kv_v_dtype,
-        batch_size=batch_size,
-        profile=profile,
-        vram_gb=vram_gb,
-        overhead_gb=overhead_gb,
-        gpu_layers=gpu_layers,
-        moe_offload=moe_offload,
-    )
+    # Check if upper bound already fits (e.g. model native context cap, pure SWA, or huge VRAM)
+    high_probe = estimate_budget(spec, ctx=effective_cap, **common_kwargs)
     if high_probe.fits:
+        capped_by_model = model_limit is not None and effective_cap == model_limit
+        capped_by_search = not capped_by_model
         return {
             "fits_minimum": True,
-            "max_ctx": max_search_ctx,
-            "capped_at_search_limit": True,
+            "max_ctx": effective_cap,
+            "model_max_ctx": spec.max_context_length,
+            "capped_at_model_limit": capped_by_model,
+            "capped_at_search_limit": capped_by_search,
             "budget": high_probe.to_dict(),
         }
 
     lo = 1
-    hi = max_search_ctx // step
+    hi = effective_cap // step
     best_units = 1
     while lo <= hi:
         mid = (lo + hi) // 2
-        res = estimate_budget(
-            spec,
-            quant=quant,
-            ctx=mid * step,
-            kv_k_dtype=kv_k_dtype,
-            kv_v_dtype=kv_v_dtype,
-            batch_size=batch_size,
-            profile=profile,
-            vram_gb=vram_gb,
-            overhead_gb=overhead_gb,
-            gpu_layers=gpu_layers,
-            moe_offload=moe_offload,
-        )
+        res = estimate_budget(spec, ctx=mid * step, **common_kwargs)
         if res.fits:
             best_units = mid
             lo = mid + 1
@@ -365,22 +365,12 @@ def solve_max_context(
             hi = mid - 1
 
     best_ctx = best_units * step
-    final_budget = estimate_budget(
-        spec,
-        quant=quant,
-        ctx=best_ctx,
-        kv_k_dtype=kv_k_dtype,
-        kv_v_dtype=kv_v_dtype,
-        batch_size=batch_size,
-        profile=profile,
-        vram_gb=vram_gb,
-        overhead_gb=overhead_gb,
-        gpu_layers=gpu_layers,
-        moe_offload=moe_offload,
-    )
+    final_budget = estimate_budget(spec, ctx=best_ctx, **common_kwargs)
     return {
         "fits_minimum": True,
         "max_ctx": best_ctx,
+        "model_max_ctx": spec.max_context_length,
+        "capped_at_model_limit": False,
         "capped_at_search_limit": False,
         "budget": final_budget.to_dict(),
     }

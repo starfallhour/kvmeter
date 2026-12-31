@@ -17,10 +17,22 @@ Most VRAM calculators still assume uniform GQA layers and hardcoded model tables
 Requires Python 3.10+. No third-party dependencies.
 
 ```bash
+pip install kvmeter
+```
+
+Or run directly without installing via `uvx`:
+
+```bash
+uvx kvmeter presets
+```
+
+To install from source for local development:
+
+```bash
 pip install -e .
 ```
 
-Or run directly from the repo without installing:
+Or run straight from a cloned repo:
 
 ```bash
 python -m kvmeter presets

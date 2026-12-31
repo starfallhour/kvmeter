@@ -199,8 +199,12 @@ def inspect_config_json(path: str | Path, params_b: float | None = None) -> tupl
     """Inspect a local HuggingFace config.json and build a ModelSpec."""
     p = Path(path)
     cfg = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Expected a JSON object in config file: {p}")
     # Handle multimodal wrappers (e.g. Gemma 3 / Qwen VL text_config)
     text_cfg = cfg.get("text_config", cfg)
+    if not isinstance(text_cfg, dict):
+        raise ValueError(f"Expected 'text_config' to be a JSON object in: {p}")
 
     model_type = str(text_cfg.get("model_type", cfg.get("model_type", "llm")))
     layers = int(text_cfg.get("num_hidden_layers", 32))

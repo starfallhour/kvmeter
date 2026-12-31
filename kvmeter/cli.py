@@ -6,8 +6,10 @@ import argparse
 from dataclasses import replace
 import json
 from pathlib import Path
+import sys
 from typing import Sequence
 
+from . import __version__
 from .core import (
     GPU_PROFILES,
     KV_BYTES,
@@ -73,7 +75,7 @@ def _spec_from_args(args: argparse.Namespace) -> ModelSpec:
     if args.model:
         return _apply_spec_overrides(get_model_preset(args.model), args)
     if args.params_b is None or args.layers is None:
-        raise SystemExit("error: provide either --model <preset> or both --params-b and --layers.")
+        raise ValueError("provide either --model <preset> or both --params-b and --layers.")
     spec = ModelSpec(
         name=f"custom-{args.params_b:g}b",
         params_b=args.params_b,
@@ -130,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="kvmeter",
         description="Zero-dependency LLM VRAM & KV-cache planner with offline GGUF header inspection.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_fit = sub.add_parser("fit", help="Estimate VRAM/RAM usage for a model and context length.")
@@ -158,9 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-
+def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "presets":
         if args.json:
             print(json.dumps({
@@ -226,6 +227,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             respect_model_limit=not args.ignore_model_ctx,
         )
         if args.json:
+            if args.cmd and out["fits_minimum"]:
+                out["launch_command"] = format_launch_command(BudgetResult(**out["budget"]), runtime=args.cmd)
             print(json.dumps(out, indent=2))
             return 0 if out["fits_minimum"] else 1
         if not out["fits_minimum"]:
@@ -237,21 +240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif out.get("capped_at_search_limit"):
             cap_note = " (search cap)"
         print(f"Max safe context: {out['max_ctx']:,} tokens{cap_note}")
-        res = estimate_budget(
-            spec,
-            quant=args.quant,
-            ctx=out["max_ctx"],
-            kv_k_dtype=args.kv_k,
-            kv_v_dtype=args.kv_v,
-            batch_size=args.batch_size,
-            profile=args.profile,
-            vram_gb=args.vram_gb,
-            overhead_gb=args.overhead_gb,
-            gpu_layers=args.gpu_layers,
-            moe_offload=args.moe_offload,
-            non_layer_fraction=args.non_layer_frac,
-            moe_resident_mult=args.moe_resident_mult,
-        )
+        res = BudgetResult(**out["budget"])
         print(_format_human_budget(res, cmd_runtime=args.cmd, model_max_ctx=spec.max_context_length))
         return 0
 
@@ -291,3 +280,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if res.fits else 1
 
     return 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return _dispatch(args)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"kvmeter: error: {exc}", file=sys.stderr)
+        return 2

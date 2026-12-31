@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import struct
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
+from kvmeter import __version__
 from kvmeter.cli import main
 from kvmeter.core import ModelSpec, estimate_budget, format_launch_command, solve_max_context
 from kvmeter.inspectors import inspect_config_json, inspect_gguf
@@ -241,6 +243,140 @@ class KvMeterCliTests(unittest.TestCase):
         d1 = json.loads(buf1.getvalue())
         d2 = json.loads(buf2.getvalue())
         self.assertGreater(d2["linear_state_gib"], d1["linear_state_gib"])
+
+    def test_cli_version_flag(self) -> None:
+        for flag in ("--version", "-V"):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    main([flag])
+            self.assertEqual(cm.exception.code, 0)
+            self.assertEqual(buf.getvalue().strip(), f"kvmeter {__version__}")
+
+    def test_cli_presets_human_and_json(self) -> None:
+        buf_txt = io.StringIO()
+        with redirect_stdout(buf_txt):
+            rc_txt = main(["presets"])
+        self.assertEqual(rc_txt, 0)
+        self.assertIn("qwen2.5-7b", buf_txt.getvalue())
+        self.assertIn("rtx4060-8gb", buf_txt.getvalue())
+
+        buf_json = io.StringIO()
+        with redirect_stdout(buf_json):
+            rc_json = main(["presets", "--json"])
+        self.assertEqual(rc_json, 0)
+        payload = json.loads(buf_json.getvalue())
+        self.assertIn("qwen3.5-35b-a3b", payload["models"])
+        self.assertIn("rtx4060-8gb", payload["gpus"])
+
+    def test_cli_max_ctx_json_includes_launch_command(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["max-ctx", "--model", "qwen2.5-7b", "--profile", "rtx4060-8gb", "--cmd", "llama", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertIn("launch_command", data)
+        self.assertIn("llama-server", data["launch_command"])
+        self.assertIn(f"-c {data['max_ctx']}", data["launch_command"])
+
+    def test_cli_max_ctx_oom_at_minimum_returns_1(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["max-ctx", "--model", "deepseek-r1-671b", "--profile", "rtx4060-8gb", "--json"])
+        self.assertEqual(rc, 1)
+        data = json.loads(buf.getvalue())
+        self.assertFalse(data["fits_minimum"])
+        self.assertEqual(data["max_ctx"], 0)
+        self.assertNotIn("launch_command", data)
+
+    def test_cli_fit_human_warns_above_native_ctx_and_returns_1_on_oom(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["fit", "--model", "qwen3-8b", "--ctx", "65536", "--profile", "rtx4060-8gb", "--cmd", "vllm"])
+        self.assertEqual(rc, 1)
+        out = buf.getvalue()
+        self.assertIn("-> OOM", out)
+        self.assertIn("exceeds model native context limit", out)
+        self.assertIn("vllm serve", out)
+
+    def test_cli_inspect_gguf_and_config_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gguf_path = Path(td) / "tiny model.gguf"
+            _build_synthetic_gguf(
+                gguf_path,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("llama")),
+                    ("general.name", 8, _pack_gguf_str("Tiny-1B")),
+                    ("general.file_type", 4, struct.pack("<I", 15)),
+                    ("general.parameter_count", 10, struct.pack("<Q", 1_000_000_000)),
+                    ("llama.block_count", 4, struct.pack("<I", 16)),
+                    ("llama.context_length", 4, struct.pack("<I", 32768)),
+                    ("llama.embedding_length", 4, struct.pack("<I", 2048)),
+                    ("llama.attention.head_count", 4, struct.pack("<I", 16)),
+                    ("llama.attention.head_count_kv", 4, struct.pack("<I", 4)),
+                ],
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(["inspect", str(gguf_path), "--ctx", "8192", "--cmd", "llama", "--json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["inspected"]["format"], "gguf")
+            self.assertTrue(data["budget"]["fits"])
+            self.assertIn("'tiny model.gguf'", data["launch_command"])
+
+    def test_cli_errors_exit_2_without_traceback(self) -> None:
+        cases = [
+            ["fit", "--model", "does-not-exist"],
+            ["fit"],
+            ["fit", "--model", "qwen2.5-7b", "--ctx", "0"],
+            ["fit", "--model", "qwen2.5-7b", "--vram-gb", "-4"],
+            ["max-ctx", "--model", "qwen2.5-7b", "--step", "0"],
+            ["inspect", "nonexistent_model_file.gguf"],
+        ]
+        for argv in cases:
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = main(argv)
+            self.assertEqual(rc, 2, msg=f"Expected rc=2 for {argv}")
+            self.assertIn("kvmeter: error:", err.getvalue())
+
+    def test_cli_inspect_invalid_files_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad_gguf = Path(td) / "bad.gguf"
+            bad_gguf.write_bytes(b"NOPE" + b"\x00" * 24)
+            bad_json = Path(td) / "config.json"
+            bad_json.write_text("[]", encoding="utf-8")
+
+            for target in (bad_gguf, bad_json):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = main(["inspect", str(target)])
+                self.assertEqual(rc, 2)
+                self.assertIn("kvmeter: error:", err.getvalue())
+
+    def test_core_boundary_validations(self) -> None:
+        spec = get_model_preset("qwen2.5-7b")
+        with self.assertRaises(ValueError):
+            estimate_budget(spec, vram_gb=0)
+        with self.assertRaises(ValueError):
+            estimate_budget(spec, overhead_gb=-0.5)
+        with self.assertRaises(ValueError):
+            solve_max_context(spec, step=0)
+        with self.assertRaises(ValueError):
+            solve_max_context(spec, max_search_ctx=-1024)
+        bad_spec = ModelSpec(name="bad", params_b=7.0, layers=32, linear_state_mb_per_layer=-1.0)
+        with self.assertRaises(ValueError):
+            estimate_budget(bad_spec)
+
+    def test_pyproject_version_and_zero_deps(self) -> None:
+        pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        text = pyproject.read_text(encoding="utf-8")
+        m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertEqual(m.group(1), __version__)
+        self.assertIn("dependencies = []", text)
 
 
 if __name__ == "__main__":

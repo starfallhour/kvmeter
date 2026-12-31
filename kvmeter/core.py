@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+import shlex
 from typing import Any
 
 GIB = 1024 ** 3
@@ -191,6 +192,12 @@ def estimate_budget(
     """Estimate VRAM & RAM usage for weights, KV cache, linear states, and runtime overhead."""
     if spec.params_b <= 0 or spec.layers <= 0 or ctx <= 0 or batch_size <= 0:
         raise ValueError("params_b, layers, ctx, and batch_size must be positive.")
+    if spec.linear_state_mb_per_layer < 0:
+        raise ValueError("linear_state_mb_per_layer must be non-negative.")
+    if spec.max_context_length is not None and spec.max_context_length <= 0:
+        raise ValueError("max_context_length must be positive.")
+    if spec.weight_file_gib is not None and spec.weight_file_gib <= 0:
+        raise ValueError("weight_file_gib must be positive.")
     if not (0.0 <= non_layer_fraction < 1.0):
         raise ValueError("non_layer_fraction must be in [0.0, 1.0).")
     if moe_resident_mult <= 0:
@@ -212,6 +219,10 @@ def estimate_budget(
         raise ValueError("arch must be one of: gqa, mha, mla, swa, hybrid.")
 
     vram_limit, overhead, prof_label = _resolve_gpu_budget(profile, vram_gb, overhead_gb)
+    if vram_limit <= 0:
+        raise ValueError("vram_gb must be positive.")
+    if overhead < 0:
+        raise ValueError("overhead_gb must be non-negative.")
 
     if spec.weight_file_gib is not None:
         weights_total_gib = float(spec.weight_file_gib)
@@ -309,6 +320,10 @@ def solve_max_context(
     respect_model_limit: bool = True,
 ) -> dict[str, Any]:
     """Binary-search the maximum context length that fits within the VRAM budget."""
+    if max_search_ctx <= 0 or step <= 0:
+        raise ValueError("max_search_ctx and step must be positive.")
+    if spec.max_context_length is not None and spec.max_context_length <= 0:
+        raise ValueError("max_context_length must be positive.")
     model_limit = spec.max_context_length if (respect_model_limit and spec.max_context_length) else None
     effective_cap = min(max_search_ctx, model_limit) if model_limit is not None else max_search_ctx
     min_ctx = min(step, effective_cap)
@@ -379,7 +394,7 @@ def solve_max_context(
 def format_launch_command(result: BudgetResult, runtime: str = "llama", model_ref: str = "") -> str:
     """Generate a safe, OOM-aware launch command for llama-server or vLLM."""
     rt = runtime.lower()
-    ref = model_ref or f"{result.model}.gguf"
+    ref = shlex.quote(model_ref or f"{result.model}.gguf")
     if rt in {"llama", "llama-server", "llama.cpp"}:
         ngl = result.gpu_layers if result.fits else result.recommended_ngl
         ctk = "f16" if result.kv_k_dtype in {"fp16", "bf16"} else result.kv_k_dtype
@@ -399,8 +414,9 @@ def format_launch_command(result: BudgetResult, runtime: str = "llama", model_re
     if rt == "vllm":
         util = min(0.95, max(0.5, round((result.total_vram_gib / result.vram_limit_gib) + 0.03, 2)))
         kv_flag = "fp8" if result.kv_k_dtype == "fp8" else "auto"
+        vllm_ref = shlex.quote(model_ref or result.model)
         return (
-            f"vllm serve {model_ref or result.model} "
+            f"vllm serve {vllm_ref} "
             f"--max-model-len {result.ctx} "
             f"--kv-cache-dtype {kv_flag} "
             f"--gpu-memory-utilization {util}"

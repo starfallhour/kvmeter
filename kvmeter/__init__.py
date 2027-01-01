@@ -13,7 +13,7 @@ from .core import (
 from .inspectors import inspect_config_json, inspect_gguf
 from .presets import MODEL_PRESETS, get_model_preset
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "BudgetResult",

@@ -11,6 +11,7 @@ GIB = 1024 ** 3
 
 # Approximate effective bits per parameter (including quantization block metadata/scales)
 QUANT_BITS: dict[str, float] = {
+    "fp32": 32.0,
     "fp16": 16.0,
     "bf16": 16.0,
     "fp8": 8.2,
@@ -23,6 +24,16 @@ QUANT_BITS: dict[str, float] = {
     "q3_k_m": 3.9,
     "q2_k": 3.0,
     "iq2_xs": 2.4,
+}
+
+# Mapping from kvmeter KV cache dtype names to llama.cpp CLI flag values (-ctk / -ctv)
+_LLAMA_KV_DTYPE_MAP: dict[str, str] = {
+    "fp16": "f16",
+    "bf16": "bf16",
+    "fp8": "f8_e4m3",
+    "q8_0": "q8_0",
+    "q5_0": "q5_0",
+    "q4_0": "q4_0",
 }
 
 # Bytes per KV element (supports symmetric or asymmetric K/V quantization, e.g., K8V4)
@@ -108,6 +119,7 @@ class BudgetResult:
     fits: bool
     utilization_pct: float
     recommended_ngl: int
+    kv_cache_ram_gib: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -192,6 +204,24 @@ def estimate_budget(
     """Estimate VRAM & RAM usage for weights, KV cache, linear states, and runtime overhead."""
     if spec.params_b <= 0 or spec.layers <= 0 or ctx <= 0 or batch_size <= 0:
         raise ValueError("params_b, layers, ctx, and batch_size must be positive.")
+    if spec.kv_heads < 0:
+        raise ValueError("kv_heads must be non-negative.")
+    if spec.head_dim < 0:
+        raise ValueError("head_dim must be non-negative.")
+    if spec.v_head_dim is not None and spec.v_head_dim < 0:
+        raise ValueError("v_head_dim must be non-negative.")
+    if spec.rope_dim < 0:
+        raise ValueError("rope_dim must be non-negative.")
+    if spec.sliding_window is not None and spec.sliding_window <= 0:
+        raise ValueError("sliding_window must be positive.")
+    if spec.full_attn_layers is not None and spec.full_attn_layers < 0:
+        raise ValueError("full_attn_layers must be non-negative.")
+    if spec.swa_layers < 0 or spec.linear_attn_layers < 0 or spec.num_experts < 0:
+        raise ValueError("swa_layers, linear_attn_layers, and num_experts must be non-negative.")
+    if spec.active_params_b is not None and spec.active_params_b <= 0:
+        raise ValueError("active_params_b must be positive.")
+    if gpu_layers is not None and gpu_layers < 0:
+        raise ValueError("gpu_layers must be non-negative.")
     if spec.linear_state_mb_per_layer < 0:
         raise ValueError("linear_state_mb_per_layer must be non-negative.")
     if spec.max_context_length is not None and spec.max_context_length <= 0:
@@ -217,6 +247,13 @@ def estimate_budget(
     arch_key = spec.arch.lower()
     if arch_key not in {"gqa", "mha", "mla", "swa", "hybrid"}:
         raise ValueError("arch must be one of: gqa, mha, mla, swa, hybrid.")
+    if arch_key == "mla" and spec.kv_lora_rank <= 0:
+        raise ValueError("kv_lora_rank must be positive for MLA models.")
+    if arch_key != "mla" and spec.kv_heads > 0:
+        if spec.head_dim == 0:
+            raise ValueError("head_dim must be positive when kv_heads > 0.")
+        if spec.v_head_dim == 0:
+            raise ValueError("v_head_dim must be positive when kv_heads > 0.")
 
     vram_limit, overhead, prof_label = _resolve_gpu_budget(profile, vram_gb, overhead_gb)
     if vram_limit <= 0:
@@ -236,7 +273,10 @@ def estimate_budget(
     per_layer_gib = (weights_total_gib * layer_fraction) / spec.layers
 
     # MoE expert offloading: keep attention + shared weights on GPU, offload routed experts to RAM
-    if moe_offload and spec.active_params_b and spec.active_params_b < spec.params_b:
+    effective_moe_offload = bool(
+        moe_offload and spec.active_params_b and spec.active_params_b < spec.params_b
+    )
+    if effective_moe_offload:
         # Heuristic: attention + shared/embedding footprint ~ active_params * moe_resident_mult
         gpu_resident_ratio = min(1.0, (spec.active_params_b * moe_resident_mult) / spec.params_b)
         eff_total_gpu_weights = weights_total_gib * gpu_resident_ratio
@@ -260,18 +300,25 @@ def estimate_budget(
     kv_bytes, lin_bytes = _kv_bytes_for_layer_type(
         spec, ctx, batch_size, KV_BYTES[k_key], KV_BYTES[v_key]
     )
-    kv_gib = kv_bytes / GIB
-    lin_gib = lin_bytes / GIB
+    kv_total_gib = kv_bytes / GIB
+    lin_total_gib = lin_bytes / GIB
 
-    total_vram = weights_gpu_gib + kv_gib + lin_gib + overhead
+    # llama.cpp keeps each layer's KV cache and recurrent state on the same device as the layer
+    gpu_layer_ratio = active_gpu_layers / spec.layers
+    kv_gpu_gib = kv_total_gib * gpu_layer_ratio
+    lin_gpu_gib = lin_total_gib * gpu_layer_ratio
+    kv_ram_gib = (kv_total_gib - kv_gpu_gib) + (lin_total_gib - lin_gpu_gib)
+
+    total_vram = weights_gpu_gib + kv_gpu_gib + lin_gpu_gib + overhead
     headroom = vram_limit - total_vram
 
-    # Compute recommended -ngl (max GPU layers that fit alongside KV + linear state + overhead)
-    available_for_weights = vram_limit - kv_gib - lin_gib - overhead - eff_non_layer_gib
-    if available_for_weights <= 0 or eff_per_layer_gib <= 0:
+    # Compute recommended -ngl (max GPU layers that fit with per-layer weight + KV + recurrent state)
+    per_layer_vram = eff_per_layer_gib + (kv_total_gib + lin_total_gib) / spec.layers
+    available_for_layers = vram_limit - overhead - eff_non_layer_gib
+    if available_for_layers <= 0 or per_layer_vram <= 0:
         rec_ngl = 0
     else:
-        rec_ngl = min(spec.layers, int(math.floor(available_for_weights / eff_per_layer_gib)))
+        rec_ngl = min(spec.layers, int(math.floor(available_for_layers / per_layer_vram)))
 
     return BudgetResult(
         model=spec.name,
@@ -285,12 +332,12 @@ def estimate_budget(
         batch_size=batch_size,
         layers=spec.layers,
         gpu_layers=active_gpu_layers,
-        moe_offload=bool(moe_offload),
+        moe_offload=effective_moe_offload,
         weights_total_gib=round(weights_total_gib, 3),
         weights_gpu_gib=round(weights_gpu_gib, 3),
         weights_ram_gib=round(weights_ram_gib, 3),
-        kv_cache_gib=round(kv_gib, 3),
-        linear_state_gib=round(lin_gib, 3),
+        kv_cache_gib=round(kv_gpu_gib, 3),
+        linear_state_gib=round(lin_gpu_gib, 3),
         overhead_gib=round(overhead, 3),
         total_vram_gib=round(total_vram, 3),
         vram_limit_gib=round(vram_limit, 3),
@@ -298,6 +345,7 @@ def estimate_budget(
         fits=headroom >= 0.0,
         utilization_pct=round((total_vram / vram_limit) * 100.0, 1) if vram_limit > 0 else 0.0,
         recommended_ngl=rec_ngl,
+        kv_cache_ram_gib=round(kv_ram_gib, 3),
     )
 
 
@@ -391,35 +439,86 @@ def solve_max_context(
     }
 
 
+def validate_launch_runtime(result: BudgetResult, runtime: str) -> str:
+    """Normalize runtime name and reject unsupported KV cache dtypes for llama.cpp."""
+    rt = runtime.lower()
+    if rt in {"llama", "llama-server", "llama.cpp"}:
+        supported = ", ".join(_LLAMA_KV_DTYPE_MAP.values())
+        for label, dtype in (("kv_k_dtype", result.kv_k_dtype), ("kv_v_dtype", result.kv_v_dtype)):
+            if dtype not in _LLAMA_KV_DTYPE_MAP:
+                raise ValueError(
+                    f"llama-server does not support KV cache dtype '{dtype}' ({label}). "
+                    f"Supported values: {supported}."
+                )
+        return "llama"
+    if rt == "vllm":
+        return "vllm"
+    raise ValueError("runtime must be 'llama' or 'vllm'.")
+
+
 def format_launch_command(result: BudgetResult, runtime: str = "llama", model_ref: str = "") -> str:
     """Generate a safe, OOM-aware launch command for llama-server or vLLM."""
-    rt = runtime.lower()
+    rt = validate_launch_runtime(result, runtime)
     ref = shlex.quote(model_ref or f"{result.model}.gguf")
-    if rt in {"llama", "llama-server", "llama.cpp"}:
+    if rt == "llama":
         ngl = result.gpu_layers if result.fits else result.recommended_ngl
-        ctk = "f16" if result.kv_k_dtype in {"fp16", "bf16"} else result.kv_k_dtype
-        ctv = "f16" if result.kv_v_dtype in {"fp16", "bf16"} else result.kv_v_dtype
+        ctk = _LLAMA_KV_DTYPE_MAP[result.kv_k_dtype]
+        ctv = _LLAMA_KV_DTYPE_MAP[result.kv_v_dtype]
+        total_ctx = result.ctx * result.batch_size if result.batch_size > 1 else result.ctx
         parts = [
             f"llama-server -m {ref}",
-            f"-c {result.ctx}",
+            f"-c {total_ctx}",
             f"-ngl {ngl}",
             f"-ctk {ctk}",
             f"-ctv {ctv}",
             "-fa on",
         ]
+        if result.batch_size > 1:
+            parts.append(f"-np {result.batch_size}")
         if result.moe_offload:
             parts.append("-ot 'exps=CPU'")
         return " ".join(parts)
 
-    if rt == "vllm":
-        util = min(0.95, max(0.5, round((result.total_vram_gib / result.vram_limit_gib) + 0.03, 2)))
-        kv_flag = "fp8" if result.kv_k_dtype == "fp8" else "auto"
-        vllm_ref = shlex.quote(model_ref or result.model)
+    util = min(0.95, max(0.5, round((result.total_vram_gib / result.vram_limit_gib) + 0.03, 2)))
+    kv_flag = "fp8" if result.kv_k_dtype == "fp8" else "auto"
+    vllm_ref = shlex.quote(model_ref or result.model)
+    return (
+        f"vllm serve {vllm_ref} "
+        f"--max-model-len {result.ctx} "
+        f"--kv-cache-dtype {kv_flag} "
+        f"--gpu-memory-utilization {util}"
+    )
+
+
+def plan_launch_command(
+    result: BudgetResult,
+    runtime: str = "llama",
+    model_ref: str = "",
+) -> tuple[str | None, str | None, list[str]]:
+    """Return (command, skip_reason, warnings) for the requested inference runtime."""
+    rt = validate_launch_runtime(result, runtime)
+    if rt == "vllm" and not result.fits:
         return (
-            f"vllm serve {vllm_ref} "
-            f"--max-model-len {result.ctx} "
-            f"--kv-cache-dtype {kv_flag} "
-            f"--gpu-memory-utilization {util}"
+            None,
+            f"exceeds VRAM budget by {-result.headroom_gib:.2f} GiB; "
+            "vLLM requires weights and KV cache to fit in VRAM",
+            [],
+        )
+    if rt == "llama" and not result.fits and result.recommended_ngl == 0:
+        return (
+            None,
+            "0 layers fit in VRAM; reduce --ctx/--quant, try --moe-offload, or pass --gpu-layers 0 for CPU-only",
+            [],
         )
 
-    raise ValueError("runtime must be 'llama' or 'vllm'.")
+    cmd = format_launch_command(result, runtime=rt, model_ref=model_ref)
+    warnings: list[str] = []
+    if rt == "vllm":
+        if result.quant not in {"fp16", "bf16", "fp32"}:
+            warnings.append(
+                f"budget assumes {result.quant} weights, but vllm serve loads native checkpoint precision "
+                "unless the model is pre-quantized or --quantization is specified"
+            )
+        if result.kv_k_dtype not in {"fp16", "bf16", "fp8"} or result.kv_v_dtype != result.kv_k_dtype:
+            warnings.append("vLLM --kv-cache-dtype only supports auto or symmetric fp8")
+    return cmd, None, warnings

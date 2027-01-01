@@ -17,14 +17,18 @@ from .core import (
     BudgetResult,
     ModelSpec,
     estimate_budget,
-    format_launch_command,
+    plan_launch_command,
     solve_max_context,
 )
 from .inspectors import inspect_config_json, inspect_gguf
 from .presets import MODEL_PRESETS, get_model_preset
 
 
-def _add_common_args(p: argparse.ArgumentParser, require_model_or_params: bool = True) -> None:
+def _add_common_args(
+    p: argparse.ArgumentParser,
+    require_model_or_params: bool = True,
+    quant_default: str | None = "q4_k_m",
+) -> None:
     if require_model_or_params:
         p.add_argument("--model", default=None, help="Built-in model preset (see `kvmeter presets`).")
         p.add_argument("--params-b", type=float, default=None, help="Total parameters in billions.")
@@ -48,7 +52,7 @@ def _add_common_args(p: argparse.ArgumentParser, require_model_or_params: bool =
                    help="Heuristic fraction of weights reserved for embeddings + lm_head (default: 0.06).")
     p.add_argument("--moe-resident-mult", type=float, default=1.15,
                    help="Heuristic multiplier for MoE GPU-resident weight share active*mult/total (default: 1.15).")
-    p.add_argument("--quant", choices=sorted(QUANT_BITS), default="q4_k_m")
+    p.add_argument("--quant", choices=sorted(QUANT_BITS), default=quant_default)
     p.add_argument("--kv-k", "--kv-dtype", dest="kv_k", choices=sorted(KV_BYTES), default="fp16",
                    help="Key cache dtype (or unified KV dtype if --kv-v is omitted).")
     p.add_argument("--kv-v", choices=sorted(KV_BYTES), default=None,
@@ -120,11 +124,53 @@ def _format_human_budget(
     ]
     if model_max_ctx is not None and res.ctx > model_max_ctx:
         lines.append(f"  Warning     : requested ctx ({res.ctx:,}) exceeds model native context limit ({model_max_ctx:,})")
-    if res.weights_ram_gib > 0:
+    if res.kv_cache_ram_gib > 0:
+        total_ram = res.weights_ram_gib + res.kv_cache_ram_gib
+        lines.append(
+            f"  System RAM  : {total_ram:.2f} GiB offloaded "
+            f"(weights={res.weights_ram_gib:.2f} GiB, kv/state={res.kv_cache_ram_gib:.2f} GiB)"
+        )
+    elif res.weights_ram_gib > 0:
         lines.append(f"  System RAM  : {res.weights_ram_gib:.2f} GiB offloaded weights")
     if cmd_runtime:
-        lines.append(f"  Launch Cmd  : {format_launch_command(res, runtime=cmd_runtime, model_ref=model_ref)}")
+        cmd, skip_reason, warnings = plan_launch_command(res, runtime=cmd_runtime, model_ref=model_ref)
+        if cmd is not None:
+            lines.append(f"  Launch Cmd  : {cmd}")
+            for w in warnings:
+                lines.append(f"  Note        : {w}")
+        else:
+            lines.append(f"  Launch Cmd  : skipped ({skip_reason})")
     return "\n".join(lines)
+
+
+def _attach_launch_command_json(
+    payload: dict,
+    res: BudgetResult,
+    cmd_runtime: str | None,
+    model_ref: str = "",
+) -> None:
+    if not cmd_runtime:
+        return
+    cmd, skip_reason, warnings = plan_launch_command(res, runtime=cmd_runtime, model_ref=model_ref)
+    if cmd is not None:
+        payload["launch_command"] = cmd
+        if warnings:
+            payload["launch_command_warnings"] = warnings
+    else:
+        payload["launch_command_skipped"] = skip_reason
+
+
+def _default_inspect_model_ref(
+    target: Path,
+    spec: ModelSpec,
+    info: dict,
+    cmd_runtime: str | None,
+) -> str:
+    if info["format"] == "gguf":
+        return str(info.get("entry_file") or target.name)
+    if cmd_runtime == "vllm":
+        return spec.name if "/" in spec.name else str(target.parent)
+    return ""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -139,6 +185,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(p_fit)
     p_fit.add_argument("--ctx", type=int, default=32768, help="Context length in tokens.")
     p_fit.add_argument("--cmd", choices=["llama", "vllm"], default=None, help="Also emit a safe launch command.")
+    p_fit.add_argument("--model-ref", default=None,
+                       help="Explicit model path or HuggingFace repo ID for --cmd output.")
 
     p_max = sub.add_parser("max-ctx", help="Solve the maximum safe context length that fits in VRAM.")
     _add_common_args(p_max)
@@ -147,13 +195,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_max.add_argument("--ignore-model-ctx", action="store_true",
                        help="Do not cap max-ctx at the model's native training context length (e.g. for YaRN/RoPE scaling).")
     p_max.add_argument("--cmd", choices=["llama", "vllm"], default=None)
+    p_max.add_argument("--model-ref", default=None,
+                       help="Explicit model path or HuggingFace repo ID for --cmd output.")
 
     p_ins = sub.add_parser("inspect", help="Inspect a local .gguf file or HuggingFace config.json offline.")
     p_ins.add_argument("path", help="Path to a local .gguf file or config.json.")
-    _add_common_args(p_ins, require_model_or_params=False)
+    _add_common_args(p_ins, require_model_or_params=False, quant_default=None)
     p_ins.add_argument("--ctx", type=int, default=32768)
     p_ins.add_argument("--params-b", type=float, default=None, help="Optional parameter count override for config.json.")
     p_ins.add_argument("--cmd", choices=["llama", "vllm"], default=None)
+    p_ins.add_argument("--model-ref", default=None,
+                       help="Explicit model path or HuggingFace repo ID for --cmd output.")
 
     p_pre = sub.add_parser("presets", help="List built-in model presets and GPU profiles.")
     p_pre.add_argument("--json", action="store_true")
@@ -196,15 +248,20 @@ def _dispatch(args: argparse.Namespace) -> int:
             non_layer_fraction=args.non_layer_frac,
             moe_resident_mult=args.moe_resident_mult,
         )
+        model_ref = args.model_ref or ""
         if args.json:
             payload = res.to_dict()
             if spec.max_context_length is not None:
                 payload["model_max_ctx"] = spec.max_context_length
-            if args.cmd:
-                payload["launch_command"] = format_launch_command(res, runtime=args.cmd)
+            _attach_launch_command_json(payload, res, args.cmd, model_ref=model_ref)
             print(json.dumps(payload, indent=2))
         else:
-            print(_format_human_budget(res, cmd_runtime=args.cmd, model_max_ctx=spec.max_context_length))
+            print(_format_human_budget(
+                res,
+                cmd_runtime=args.cmd,
+                model_ref=model_ref,
+                model_max_ctx=spec.max_context_length,
+            ))
         return 0 if res.fits else 1
 
     if args.command == "max-ctx":
@@ -226,9 +283,10 @@ def _dispatch(args: argparse.Namespace) -> int:
             step=args.step,
             respect_model_limit=not args.ignore_model_ctx,
         )
+        model_ref = args.model_ref or ""
         if args.json:
             if args.cmd and out["fits_minimum"]:
-                out["launch_command"] = format_launch_command(BudgetResult(**out["budget"]), runtime=args.cmd)
+                _attach_launch_command_json(out, BudgetResult(**out["budget"]), args.cmd, model_ref=model_ref)
             print(json.dumps(out, indent=2))
             return 0 if out["fits_minimum"] else 1
         if not out["fits_minimum"]:
@@ -241,17 +299,28 @@ def _dispatch(args: argparse.Namespace) -> int:
             cap_note = " (search cap)"
         print(f"Max safe context: {out['max_ctx']:,} tokens{cap_note}")
         res = BudgetResult(**out["budget"])
-        print(_format_human_budget(res, cmd_runtime=args.cmd, model_max_ctx=spec.max_context_length))
+        print(_format_human_budget(
+            res,
+            cmd_runtime=args.cmd,
+            model_ref=model_ref,
+            model_max_ctx=spec.max_context_length,
+        ))
         return 0
 
     if args.command == "inspect":
         target = Path(args.path)
         if target.suffix.lower() == ".gguf":
+            if args.quant is not None:
+                print(
+                    "kvmeter: warning: --quant is ignored for .gguf files "
+                    "(using actual GGUF file size and metadata).",
+                    file=sys.stderr,
+                )
             spec, info = inspect_gguf(target)
             quant = info["quant_guess"]
         else:
             spec, info = inspect_config_json(target, params_b=args.params_b)
-            quant = args.quant
+            quant = args.quant or "q4_k_m"
         spec = _apply_spec_overrides(spec, args)
         res = estimate_budget(
             spec,
@@ -268,15 +337,20 @@ def _dispatch(args: argparse.Namespace) -> int:
             non_layer_fraction=args.non_layer_frac,
             moe_resident_mult=args.moe_resident_mult,
         )
+        model_ref = args.model_ref or _default_inspect_model_ref(target, spec, info, args.cmd)
         if args.json:
             payload = {"inspected": info, "budget": res.to_dict()}
             if spec.max_context_length is not None:
                 payload["model_max_ctx"] = spec.max_context_length
-            if args.cmd:
-                payload["launch_command"] = format_launch_command(res, runtime=args.cmd, model_ref=target.name)
+            _attach_launch_command_json(payload, res, args.cmd, model_ref=model_ref)
             print(json.dumps(payload, indent=2))
         else:
-            print(_format_human_budget(res, cmd_runtime=args.cmd, model_ref=target.name, model_max_ctx=spec.max_context_length))
+            print(_format_human_budget(
+                res,
+                cmd_runtime=args.cmd,
+                model_ref=model_ref,
+                model_max_ctx=spec.max_context_length,
+            ))
         return 0 if res.fits else 1
 
     return 2

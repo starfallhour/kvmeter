@@ -6,10 +6,10 @@ Most VRAM calculators still assume uniform GQA layers and hardcoded model tables
 
 ## What it handles
 
-- **Offline GGUF v2/v3 header parser** — reads tensor/architecture metadata directly with `struct` (no `gguf` package, no network calls, no loading weights into RAM).
+- **Offline GGUF v2/v3 header parser** — reads tensor/architecture metadata directly with `struct` (no `gguf` package, no network calls, no loading weights into RAM). Handles split multi-shard models (`-00001-of-NNNNN.gguf`) by summing shard sizes and pointing launch commands at shard 1.
 - **Modern attention layouts** — `GQA`, `MHA`, DeepSeek `MLA`, Sliding-Window Attention (`SWA`), and `Hybrid` mixes (Full + SWA + constant-state Linear/DeltaNet/Mamba layers).
 - **Asymmetric K/V cache quantization** — separate `--kv-k` and `--kv-v` dtypes (e.g. `-ctk q8_0 -ctv q4_0`).
-- **MoE & partial GPU offloading** — estimates `-ngl` recommendations and MoE routed-expert RAM offload (`--moe-offload` -> `-ot 'exps=CPU'`).
+- **MoE & partial GPU offloading** — splits per-layer weights, KV cache, and recurrent state across GPU/RAM for `--gpu-layers` / `-ngl` recommendations, and supports MoE routed-expert RAM offload (`--moe-offload` -> `-ot 'exps=CPU'`).
 - **Max context solver** — binary-searches the largest context window that fits your GPU VRAM budget while respecting the model's native training context limit (`kvmeter max-ctx`; pass `--ignore-model-ctx` for RoPE/YaRN extrapolation).
 
 ## Install
@@ -56,7 +56,7 @@ Inspect a local `.gguf` file or `config.json` completely offline:
 
 ```bash
 kvmeter inspect ./model-q4_k_m.gguf --ctx 65536 --kv-k q8_0 --kv-v q4_0 --profile rtx4060-8gb --cmd llama
-kvmeter inspect ./config.json --quant q4_k_m --ctx 131072 --profile rtx4090-24gb --cmd vllm
+kvmeter inspect ./config.json --quant q4_k_m --ctx 131072 --profile rtx4090-24gb --cmd vllm --model-ref org/model
 ```
 
 Append `--json` to any subcommand for machine-readable output.

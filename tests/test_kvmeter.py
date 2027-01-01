@@ -13,7 +13,14 @@ from pathlib import Path
 
 from kvmeter import __version__
 from kvmeter.cli import main
-from kvmeter.core import ModelSpec, estimate_budget, format_launch_command, solve_max_context
+from kvmeter.core import (
+    GIB,
+    ModelSpec,
+    estimate_budget,
+    format_launch_command,
+    plan_launch_command,
+    solve_max_context,
+)
 from kvmeter.inspectors import inspect_config_json, inspect_gguf
 from kvmeter.presets import get_model_preset
 
@@ -23,7 +30,11 @@ def _pack_gguf_str(s: str) -> bytes:
     return struct.pack("<Q", len(raw)) + raw
 
 
-def _build_synthetic_gguf(path: Path, kv_pairs: list[tuple[str, int, bytes]]) -> None:
+def _build_synthetic_gguf(
+    path: Path,
+    kv_pairs: list[tuple[str, int, bytes]],
+    pad_bytes: int = 0,
+) -> None:
     """Write a minimal valid GGUF v3 file with header KV metadata."""
     buf = bytearray()
     buf += b"GGUF"
@@ -32,6 +43,8 @@ def _build_synthetic_gguf(path: Path, kv_pairs: list[tuple[str, int, bytes]]) ->
         buf += _pack_gguf_str(key)
         buf += struct.pack("<I", vtype)
         buf += payload
+    if pad_bytes > 0:
+        buf += b"\x00" * pad_bytes
     path.write_bytes(bytes(buf))
 
 
@@ -297,7 +310,8 @@ class KvMeterCliTests(unittest.TestCase):
         out = buf.getvalue()
         self.assertIn("-> OOM", out)
         self.assertIn("exceeds model native context limit", out)
-        self.assertIn("vllm serve", out)
+        self.assertIn("Launch Cmd  : skipped", out)
+        self.assertNotIn("vllm serve", out)
 
     def test_cli_inspect_gguf_and_config_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -354,6 +368,412 @@ class KvMeterCliTests(unittest.TestCase):
                     rc = main(["inspect", str(target)])
                 self.assertEqual(rc, 2)
                 self.assertIn("kvmeter: error:", err.getvalue())
+
+    def test_split_gguf_sums_shards_and_uses_first_shard_in_cmd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            shard_pad = 5 * 1024 * 1024  # 5 MiB per shard -> ~15 MiB total (> 0.01 GiB)
+            s1 = d / "demo-00001-of-00003.gguf"
+            s2 = d / "demo-00002-of-00003.gguf"
+            s3 = d / "demo-00003-of-00003.gguf"
+            _build_synthetic_gguf(
+                s1,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("llama")),
+                    ("general.name", 8, _pack_gguf_str("Split-Demo")),
+                    ("general.file_type", 4, struct.pack("<I", 15)),
+                    ("split.no", 4, struct.pack("<I", 0)),
+                    ("split.count", 4, struct.pack("<I", 3)),
+                    ("llama.block_count", 4, struct.pack("<I", 16)),
+                    ("llama.embedding_length", 4, struct.pack("<I", 2048)),
+                    ("llama.attention.head_count", 4, struct.pack("<I", 16)),
+                    ("llama.attention.head_count_kv", 4, struct.pack("<I", 4)),
+                ],
+                pad_bytes=shard_pad,
+            )
+            _build_synthetic_gguf(
+                s2,
+                [
+                    ("split.no", 4, struct.pack("<I", 1)),
+                    ("split.count", 4, struct.pack("<I", 3)),
+                ],
+                pad_bytes=shard_pad,
+            )
+            _build_synthetic_gguf(
+                s3,
+                [
+                    ("split.no", 4, struct.pack("<I", 2)),
+                    ("split.count", 4, struct.pack("<I", 3)),
+                ],
+                pad_bytes=shard_pad,
+            )
+            expected_gib = round((s1.stat().st_size + s2.stat().st_size + s3.stat().st_size) / GIB, 4)
+            spec, info = inspect_gguf(s2)
+            self.assertEqual(info["split_count"], 3)
+            self.assertEqual(info["entry_file"], s1.name)
+            self.assertEqual(spec.weight_file_gib, expected_gib)
+            self.assertEqual(spec.name, "Split-Demo")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main([
+                    "inspect", str(s2), "--ctx", "512",
+                    "--vram-gb", "0.014", "--overhead-gb", "0.0",
+                    "--cmd", "llama", "--json",
+                ])
+            self.assertEqual(rc, 1)
+            payload = json.loads(buf.getvalue())
+            self.assertFalse(payload["budget"]["fits"])
+            self.assertIn(s1.name, payload["launch_command"])
+
+    def test_split_gguf_missing_shard_and_bad_filename_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            s1 = d / "broken-00001-of-00002.gguf"
+            _build_synthetic_gguf(
+                s1,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("llama")),
+                    ("split.count", 4, struct.pack("<I", 2)),
+                    ("llama.block_count", 4, struct.pack("<I", 8)),
+                    ("llama.embedding_length", 4, struct.pack("<I", 1024)),
+                    ("llama.attention.head_count", 4, struct.pack("<I", 8)),
+                ],
+            )
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = main(["inspect", str(s1)])
+            self.assertEqual(rc, 2)
+            self.assertIn("broken-00002-of-00002.gguf", err.getvalue())
+
+            bad_name = d / "single-name.gguf"
+            _build_synthetic_gguf(
+                bad_name,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("llama")),
+                    ("split.count", 4, struct.pack("<I", 2)),
+                ],
+            )
+            with self.assertRaises(ValueError):
+                inspect_gguf(bad_name)
+
+    def test_qwen3_moe_config_reads_num_experts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            cfg = {
+                "model_type": "qwen3_moe",
+                "hidden_size": 2048,
+                "num_hidden_layers": 48,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 4,
+                "head_dim": 128,
+                "moe_intermediate_size": 768,
+                "num_experts": 128,
+                "num_experts_per_tok": 8,
+                "vocab_size": 151936,
+            }
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            spec, _ = inspect_config_json(p)
+            self.assertEqual(spec.num_experts, 128)
+            self.assertGreater(spec.params_b, 25.0)
+            self.assertIsNotNone(spec.active_params_b)
+            res = estimate_budget(spec, quant="q4_k_m", ctx=4096, profile="rtx4060-8gb")
+            self.assertFalse(res.fits)
+
+    def test_config_use_sliding_window_false_and_max_window_layers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p_false = Path(td) / "no_swa.json"
+            p_false.write_text(
+                json.dumps({
+                    "model_type": "qwen2",
+                    "hidden_size": 3584,
+                    "num_hidden_layers": 28,
+                    "num_attention_heads": 28,
+                    "num_key_value_heads": 4,
+                    "sliding_window": 32768,
+                    "use_sliding_window": False,
+                    "max_window_layers": 28,
+                    "max_position_embeddings": 131072,
+                }),
+                encoding="utf-8",
+            )
+            spec_full, _ = inspect_config_json(p_false, params_b=7.6)
+            self.assertEqual(spec_full.arch, "gqa")
+            self.assertIsNone(spec_full.sliding_window)
+            res_full = estimate_budget(spec_full, quant="q4_k_m", ctx=131072, profile="rtx4060-8gb")
+            self.assertFalse(res_full.fits)
+
+            p_hyb = Path(td) / "max_win.json"
+            p_hyb.write_text(
+                json.dumps({
+                    "model_type": "qwen2",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 32,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 4,
+                    "sliding_window": 4096,
+                    "use_sliding_window": True,
+                    "max_window_layers": 4,
+                }),
+                encoding="utf-8",
+            )
+            spec_hyb, _ = inspect_config_json(p_hyb, params_b=4.0)
+            self.assertEqual(spec_hyb.arch, "hybrid")
+            self.assertEqual(spec_hyb.full_attn_layers, 4)
+            self.assertEqual(spec_hyb.swa_layers, 28)
+
+            p_all_full = Path(td) / "all_full.json"
+            p_all_full.write_text(
+                json.dumps({
+                    "model_type": "qwen2",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 32,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 4,
+                    "sliding_window": 4096,
+                    "use_sliding_window": True,
+                    "max_window_layers": 32,
+                }),
+                encoding="utf-8",
+            )
+            spec_all_full, _ = inspect_config_json(p_all_full, params_b=4.0)
+            self.assertEqual(spec_all_full.arch, "gqa")
+            self.assertIsNone(spec_all_full.sliding_window)
+
+    def test_gemma3_gguf_sliding_window_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            base_kv = [
+                ("general.architecture", 8, _pack_gguf_str("gemma3")),
+                ("general.file_type", 4, struct.pack("<I", 15)),
+                ("general.parameter_count", 10, struct.pack("<Q", 12_000_000_000)),
+                ("gemma3.block_count", 4, struct.pack("<I", 48)),
+                ("gemma3.embedding_length", 4, struct.pack("<I", 3840)),
+                ("gemma3.attention.head_count", 4, struct.pack("<I", 16)),
+                ("gemma3.attention.head_count_kv", 4, struct.pack("<I", 8)),
+                ("gemma3.attention.key_length", 4, struct.pack("<I", 256)),
+                ("gemma3.attention.sliding_window", 4, struct.pack("<I", 1024)),
+            ]
+            p_default = d / "gemma3-default.gguf"
+            _build_synthetic_gguf(p_default, base_kv)
+            spec_def, _ = inspect_gguf(p_default)
+            self.assertEqual(spec_def.arch, "hybrid")
+            self.assertEqual(spec_def.full_attn_layers, 8)
+            self.assertEqual(spec_def.swa_layers, 40)
+            self.assertFalse(estimate_budget(spec_def, ctx=65536, profile="rtx4060-8gb").fits)
+
+            p_int = d / "gemma3-int.gguf"
+            _build_synthetic_gguf(
+                p_int,
+                base_kv + [("gemma3.attention.sliding_window_pattern", 4, struct.pack("<I", 4))],
+            )
+            spec_int, _ = inspect_gguf(p_int)
+            self.assertEqual(spec_int.full_attn_layers, 12)
+            self.assertEqual(spec_int.swa_layers, 36)
+
+            bools = [False if (i + 1) % 6 == 0 else True for i in range(48)]
+            bool_arr = struct.pack("<IQ48?", 7, 48, *bools)
+            p_arr = d / "gemma3-arr.gguf"
+            _build_synthetic_gguf(
+                p_arr,
+                base_kv + [("gemma3.attention.sliding_window_pattern", 9, bool_arr)],
+            )
+            spec_arr, _ = inspect_gguf(p_arr)
+            self.assertEqual(spec_arr.full_attn_layers, 8)
+            self.assertEqual(spec_arr.swa_layers, 40)
+
+    def test_config_explicit_nulls_and_negative_heads_and_mamba_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            p_null = d / "nulls.json"
+            p_null.write_text(
+                json.dumps({
+                    "_name_or_path": None,
+                    "text_config": None,
+                    "model_type": "llama",
+                    "num_hidden_layers": None,
+                    "hidden_size": None,
+                    "num_attention_heads": None,
+                    "num_key_value_heads": None,
+                    "head_dim": None,
+                    "sliding_window": None,
+                    "num_experts": None,
+                    "max_position_embeddings": None,
+                }),
+                encoding="utf-8",
+            )
+            spec_null, _ = inspect_config_json(p_null)
+            self.assertEqual(spec_null.layers, 32)
+            self.assertEqual(spec_null.kv_heads, 32)
+
+            p_neg = d / "neg.json"
+            p_neg.write_text(
+                json.dumps({
+                    "num_hidden_layers": 8,
+                    "hidden_size": 1024,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": -1,
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                inspect_config_json(p_neg)
+
+            p_mamba = d / "mamba.gguf"
+            _build_synthetic_gguf(
+                p_mamba,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("mamba")),
+                    ("general.parameter_count", 10, struct.pack("<Q", 2_800_000_000)),
+                    ("mamba.block_count", 4, struct.pack("<I", 64)),
+                    ("mamba.embedding_length", 4, struct.pack("<I", 2560)),
+                    ("mamba.attention.head_count", 4, struct.pack("<I", 0)),
+                    ("mamba.attention.head_count_kv", 4, struct.pack("<I", 0)),
+                ],
+            )
+            spec_mamba, _ = inspect_gguf(p_mamba)
+            self.assertEqual(spec_mamba.kv_heads, 0)
+            res_mamba = estimate_budget(spec_mamba, ctx=4096, profile="rtx4060-8gb")
+            self.assertEqual(res_mamba.kv_cache_gib, 0.0)
+            self.assertTrue(res_mamba.fits)
+
+    def test_gguf_file_type_names_and_llama_kv_flags(self) -> None:
+        expected = {0: "fp32", 20: "iq2_xs", 23: "q3_k_m", 30: "iq4_xs", 32: "bf16"}
+        with tempfile.TemporaryDirectory() as td:
+            for ftype, qname in expected.items():
+                p = Path(td) / f"ft-{ftype}.gguf"
+                _build_synthetic_gguf(
+                    p,
+                    [
+                        ("general.architecture", 8, _pack_gguf_str("llama")),
+                        ("general.file_type", 4, struct.pack("<I", ftype)),
+                        ("llama.block_count", 4, struct.pack("<I", 4)),
+                        ("llama.embedding_length", 4, struct.pack("<I", 256)),
+                        ("llama.attention.head_count", 4, struct.pack("<I", 4)),
+                    ],
+                )
+                _, info = inspect_gguf(p)
+                self.assertEqual(info["quant_guess"], qname, msg=f"file_type={ftype}")
+
+        spec = get_model_preset("qwen2.5-7b")
+        r_fp8 = estimate_budget(spec, ctx=8192, kv_k_dtype="fp8", kv_v_dtype="bf16")
+        cmd = format_launch_command(r_fp8, runtime="llama")
+        self.assertIn("-ctk f8_e4m3 -ctv bf16", cmd)
+
+        for bad_kv in ("int8", "int4"):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = main(["fit", "--model", "qwen2.5-7b", "--ctx", "131072", "--kv-k", bad_kv, "--cmd", "llama"])
+            self.assertEqual(rc, 2)
+            self.assertIn("does not support KV cache dtype", err.getvalue())
+
+    def test_partial_gpu_layers_splits_kv_cache_and_ngl_is_exact(self) -> None:
+        spec = get_model_preset("llama-3.1-8b")
+        full = estimate_budget(spec, quant="q4_k_m", ctx=32768, kv_k_dtype="fp16", profile="rtx4060-8gb")
+        zero = estimate_budget(spec, quant="q4_k_m", ctx=32768, kv_k_dtype="fp16", profile="rtx4060-8gb", gpu_layers=0)
+        half = estimate_budget(
+            spec, quant="q4_k_m", ctx=32768, kv_k_dtype="fp16",
+            profile="rtx4060-8gb", gpu_layers=spec.layers // 2,
+        )
+        self.assertEqual(zero.kv_cache_gib, 0.0)
+        self.assertAlmostEqual(zero.kv_cache_ram_gib, full.kv_cache_gib, delta=0.01)
+        self.assertAlmostEqual(half.kv_cache_gib, full.kv_cache_gib / 2.0, delta=0.01)
+        self.assertGreater(half.kv_cache_ram_gib, 0.0)
+
+        rec = full.recommended_ngl
+        self.assertGreater(rec, 0)
+        self.assertLess(rec, spec.layers)
+        self.assertTrue(
+            estimate_budget(spec, quant="q4_k_m", ctx=32768, kv_k_dtype="fp16", profile="rtx4060-8gb", gpu_layers=rec).fits
+        )
+        self.assertFalse(
+            estimate_budget(spec, quant="q4_k_m", ctx=32768, kv_k_dtype="fp16", profile="rtx4060-8gb", gpu_layers=rec + 1).fits
+        )
+
+    def test_batch_size_np_and_dense_moe_offload_and_oom_commands(self) -> None:
+        spec = get_model_preset("llama-3.1-8b")
+        b4 = estimate_budget(spec, ctx=4096, batch_size=4, moe_offload=True, profile="rtx4090-24gb")
+        self.assertFalse(b4.moe_offload)
+        cmd_b4 = format_launch_command(b4, runtime="llama")
+        self.assertIn("-c 16384", cmd_b4)
+        self.assertIn("-np 4", cmd_b4)
+        self.assertNotIn("-ot 'exps=CPU'", cmd_b4)
+
+        b1 = estimate_budget(spec, ctx=4096, batch_size=1, profile="rtx4090-24gb")
+        self.assertNotIn("-np", format_launch_command(b1, runtime="llama"))
+
+        oom_zero = estimate_budget(spec, ctx=8192, vram_gb=1.0, overhead_gb=0.9)
+        self.assertFalse(oom_zero.fits)
+        self.assertEqual(oom_zero.recommended_ngl, 0)
+        cmd, skip, _ = plan_launch_command(oom_zero, runtime="llama")
+        self.assertIsNone(cmd)
+        self.assertIsNotNone(skip)
+
+        oom_partial = estimate_budget(spec, ctx=32768, kv_k_dtype="fp16", profile="rtx4060-8gb")
+        self.assertFalse(oom_partial.fits)
+        self.assertGreater(oom_partial.recommended_ngl, 0)
+        cmd_p, skip_p, _ = plan_launch_command(oom_partial, runtime="llama")
+        self.assertIsNone(skip_p)
+        assert cmd_p is not None
+        self.assertIn(f"-ngl {oom_partial.recommended_ngl}", cmd_p)
+
+    def test_inspect_config_vllm_model_ref_and_gguf_quant_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg_path = d / "config.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "model_type": "llama",
+                    "num_hidden_layers": 16,
+                    "hidden_size": 1024,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 4,
+                }),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main([
+                    "inspect", str(cfg_path), "--params-b", "2.0", "--quant", "q4_k_m",
+                    "--ctx", "4096", "--profile", "rtx4090-24gb", "--cmd", "vllm", "--json",
+                ])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertNotIn("config.json", data["launch_command"])
+            self.assertTrue(data.get("launch_command_warnings"))
+
+            buf_ref = io.StringIO()
+            with redirect_stdout(buf_ref):
+                rc_ref = main([
+                    "inspect", str(cfg_path), "--params-b", "2.0", "--quant", "fp16",
+                    "--ctx", "4096", "--profile", "rtx4090-24gb",
+                    "--cmd", "vllm", "--model-ref", "org/my-model", "--json",
+                ])
+            self.assertEqual(rc_ref, 0)
+            data_ref = json.loads(buf_ref.getvalue())
+            self.assertIn("org/my-model", data_ref["launch_command"])
+            self.assertNotIn("launch_command_warnings", data_ref)
+
+            gguf_path = d / "tiny.gguf"
+            _build_synthetic_gguf(
+                gguf_path,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("llama")),
+                    ("general.file_type", 4, struct.pack("<I", 15)),
+                    ("general.parameter_count", 10, struct.pack("<Q", 1_000_000_000)),
+                    ("llama.block_count", 4, struct.pack("<I", 8)),
+                    ("llama.embedding_length", 4, struct.pack("<I", 512)),
+                    ("llama.attention.head_count", 4, struct.pack("<I", 8)),
+                ],
+            )
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc_g = main(["inspect", str(gguf_path), "--quant", "q8_0", "--json"])
+            self.assertEqual(rc_g, 0)
+            self.assertIn("--quant is ignored for .gguf files", err_buf.getvalue())
+            parsed = json.loads(out_buf.getvalue())
+            self.assertEqual(parsed["budget"]["quant"], "q4_k_m")
 
     def test_core_boundary_validations(self) -> None:
         spec = get_model_preset("qwen2.5-7b")

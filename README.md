@@ -52,11 +52,12 @@ Solve the maximum safe context window on an 8 GB GPU for `Qwen3.5-35B-A3B` (hybr
 kvmeter max-ctx --model qwen3.5-35b-a3b --quant q4_k_m --kv-k q8_0 --moe-offload --profile rtx4060-8gb --cmd llama
 ```
 
-Inspect a local `.gguf` file or `config.json` completely offline:
+Inspect a local `.gguf` file, `config.json`, or model directory completely offline (or solve max context directly with `max-ctx --file`):
 
 ```bash
 kvmeter inspect ./model-q4_k_m.gguf --ctx 65536 --kv-k q8_0 --kv-v q4_0 --profile rtx4060-8gb --cmd llama
-kvmeter inspect ./config.json --quant q4_k_m --ctx 131072 --profile rtx4090-24gb --cmd vllm --model-ref org/model
+kvmeter inspect ./model-dir/ --quant q4_k_m --ctx 131072 --profile rtx4090-24gb --cmd vllm --model-ref org/model
+kvmeter max-ctx --file ./model-q4_k_m.gguf --kv-k q8_0 --profile rtx4060-8gb --cmd llama
 ```
 
 Append `--json` to any subcommand for machine-readable output.

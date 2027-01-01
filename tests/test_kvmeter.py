@@ -877,6 +877,245 @@ class KvMeterCliTests(unittest.TestCase):
             self.assertEqual(spec_gemma2.full_attn_layers, 2)
             self.assertEqual(spec_gemma2.swa_layers, 3)
 
+    def test_non_finite_and_hybrid_layer_sum_validations(self) -> None:
+        spec = get_model_preset("qwen2.5-7b")
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                estimate_budget(spec, vram_gb=bad_val)
+            with self.assertRaises(ValueError):
+                estimate_budget(spec, overhead_gb=bad_val)
+            with self.assertRaises(ValueError):
+                estimate_budget(ModelSpec(name="bad", params_b=bad_val, layers=16))
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = main(["fit", "--model", "qwen2.5-7b", "--vram-gb", "nan"])
+        self.assertEqual(rc, 2)
+
+        with self.assertRaises(ValueError):
+            estimate_budget(
+                ModelSpec(
+                    name="bad-hyb-1",
+                    params_b=4.0,
+                    layers=10,
+                    arch="hybrid",
+                    swa_layers=6,
+                    linear_attn_layers=6,
+                )
+            )
+        with self.assertRaises(ValueError):
+            estimate_budget(
+                ModelSpec(
+                    name="bad-hyb-2",
+                    params_b=4.0,
+                    layers=10,
+                    arch="hybrid",
+                    full_attn_layers=5,
+                    swa_layers=4,
+                    linear_attn_layers=2,
+                )
+            )
+
+    def test_vllm_skips_offload_and_emits_max_num_seqs(self) -> None:
+        dense = get_model_preset("llama-3.1-8b")
+        partial = estimate_budget(
+            dense, quant="fp16", ctx=4096, profile="a100-80gb", gpu_layers=16
+        )
+        cmd, skip, _ = plan_launch_command(partial, runtime="vllm")
+        self.assertIsNone(cmd)
+        self.assertIn("offloading", skip or "")
+
+        moe = get_model_preset("qwen3.5-35b-a3b")
+        moe_off = estimate_budget(
+            moe, quant="q4_k_m", ctx=8192, profile="rtx4090-24gb", moe_offload=True
+        )
+        cmd_m, skip_m, _ = plan_launch_command(moe_off, runtime="vllm")
+        self.assertIsNone(cmd_m)
+        self.assertIn("offloading", skip_m or "")
+
+        batched = estimate_budget(
+            dense, quant="fp16", ctx=4096, batch_size=4, profile="a100-80gb"
+        )
+        cmd_b = format_launch_command(batched, runtime="vllm")
+        self.assertIn("--max-num-seqs 4", cmd_b)
+
+    def test_config_tie_word_embeddings_and_shared_expert_and_dense_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            p_tied = d / "tied.json"
+            base = {
+                "model_type": "qwen3",
+                "hidden_size": 1024,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "intermediate_size": 3072,
+                "vocab_size": 151936,
+            }
+            p_tied.write_text(json.dumps({**base, "tie_word_embeddings": True}), encoding="utf-8")
+            p_untied = d / "untied.json"
+            p_untied.write_text(json.dumps({**base, "tie_word_embeddings": False}), encoding="utf-8")
+            s_tied, _ = inspect_config_json(p_tied)
+            s_untied, _ = inspect_config_json(p_untied)
+            self.assertAlmostEqual(s_tied.params_b, 0.60, delta=0.02)
+            self.assertGreater(s_untied.params_b, s_tied.params_b + 0.1)
+
+            p_moe = d / "moe_prefix.json"
+            p_moe.write_text(
+                json.dumps({
+                    "model_type": "deepseek_v3",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 10,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 4,
+                    "intermediate_size": 4096,
+                    "moe_intermediate_size": 512,
+                    "shared_expert_intermediate_size": 1024,
+                    "num_experts": 16,
+                    "num_experts_per_tok": 2,
+                    "first_k_dense_replace": 2,
+                    "vocab_size": 32000,
+                }),
+                encoding="utf-8",
+            )
+            p_moe_all = d / "moe_all.json"
+            p_moe_all.write_text(
+                json.dumps({
+                    "model_type": "deepseek_v3",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 10,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 4,
+                    "intermediate_size": 4096,
+                    "moe_intermediate_size": 512,
+                    "shared_expert_intermediate_size": 1024,
+                    "num_experts": 16,
+                    "num_experts_per_tok": 2,
+                    "first_k_dense_replace": 0,
+                    "vocab_size": 32000,
+                }),
+                encoding="utf-8",
+            )
+            s_prefix, _ = inspect_config_json(p_moe)
+            s_all, _ = inspect_config_json(p_moe_all)
+            self.assertLess(s_prefix.params_b, s_all.params_b)
+
+            with self.assertRaises(ValueError):
+                inspect_config_json(p_tied, params_b=float("nan"))
+
+    def test_gguf_hardening_nesting_kv_count_and_split_no(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Oversized kv_count
+            p_kv = d / "huge_kv.gguf"
+            p_kv.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 2_000_000))
+            with self.assertRaises(ValueError):
+                inspect_gguf(p_kv)
+
+            # Deeply nested array (>8 levels)
+            nested = struct.pack("<I", 4)  # UINT32 scalar inside innermost array
+            for _ in range(10):
+                nested = struct.pack("<IQ", 9, 1) + nested
+            p_nest = d / "deep.gguf"
+            p_nest.write_bytes(
+                b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + _pack_gguf_str("bad.arr") + struct.pack("<I", 9) + nested
+            )
+            with self.assertRaises(ValueError):
+                inspect_gguf(p_nest)
+
+            # split.no mismatch
+            s1 = d / "mismatch-00001-of-00002.gguf"
+            s2 = d / "mismatch-00002-of-00002.gguf"
+            _build_synthetic_gguf(
+                s1,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("llama")),
+                    ("split.no", 4, struct.pack("<I", 1)),
+                    ("split.count", 4, struct.pack("<I", 2)),
+                ],
+            )
+            _build_synthetic_gguf(s2, [("split.no", 4, struct.pack("<I", 1)), ("split.count", 4, struct.pack("<I", 2))])
+            with self.assertRaises(ValueError):
+                inspect_gguf(s1)
+
+    def test_cli_inspect_dir_and_max_ctx_file_and_oom_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Inspect directory with config.json
+            (d / "config.json").write_text(
+                json.dumps({
+                    "model_type": "qwen3",
+                    "num_hidden_layers": 16,
+                    "hidden_size": 1024,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 4,
+                    "tie_word_embeddings": True,
+                }),
+                encoding="utf-8",
+            )
+            out_dir = io.StringIO()
+            with redirect_stdout(out_dir):
+                rc = main(["inspect", str(d), "--ctx", "4096", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out_dir.getvalue())["inspected"]["format"], "hf_config_json")
+
+            # Empty directory fails cleanly with exit 2
+            empty_dir = d / "empty"
+            empty_dir.mkdir()
+            err_empty = io.StringIO()
+            with redirect_stderr(err_empty):
+                rc_empty = main(["inspect", str(empty_dir)])
+            self.assertEqual(rc_empty, 2)
+            self.assertIn("config.json", err_empty.getvalue())
+
+            # inspect .gguf --params-b warns on stderr
+            gguf_path = d / "sample.gguf"
+            _build_synthetic_gguf(
+                gguf_path,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("llama")),
+                    ("general.file_type", 4, struct.pack("<I", 15)),
+                    ("general.parameter_count", 10, struct.pack("<Q", 1_000_000_000)),
+                    ("llama.block_count", 4, struct.pack("<I", 16)),
+                    ("llama.embedding_length", 4, struct.pack("<I", 2048)),
+                    ("llama.attention.head_count", 4, struct.pack("<I", 16)),
+                    ("llama.attention.head_count_kv", 4, struct.pack("<I", 4)),
+                    ("llama.context_length", 4, struct.pack("<I", 32768)),
+                ],
+            )
+            out_w = io.StringIO()
+            err_w = io.StringIO()
+            with redirect_stdout(out_w), redirect_stderr(err_w):
+                rc_w = main(["inspect", str(gguf_path), "--params-b", "7.0", "--json"])
+            self.assertEqual(rc_w, 0)
+            self.assertIn("--params-b is ignored for .gguf files", err_w.getvalue())
+
+            # max-ctx --file <gguf>
+            out_mc = io.StringIO()
+            with redirect_stdout(out_mc):
+                rc_mc = main(["max-ctx", "--file", str(gguf_path), "--profile", "rtx4060-8gb", "--cmd", "llama", "--json"])
+            self.assertEqual(rc_mc, 0)
+            mc_data = json.loads(out_mc.getvalue())
+            self.assertEqual(mc_data["max_ctx"], 32768)
+            self.assertIn("sample.gguf", mc_data["launch_command"])
+
+        # max-ctx rejects invalid llama KV dtype even on OOM model
+        err_kv = io.StringIO()
+        with redirect_stderr(err_kv):
+            rc_kv = main(["max-ctx", "--model", "deepseek-r1-671b", "--kv-k", "int8", "--cmd", "llama"])
+        self.assertEqual(rc_kv, 2)
+
+        # max-ctx OOM message uses effective min_ctx rather than raw --step
+        out_oom = io.StringIO()
+        with redirect_stdout(out_oom):
+            rc_oom = main([
+                "max-ctx", "--model", "deepseek-r1-671b",
+                "--profile", "rtx4060-8gb", "--step", "4096", "--max-search-ctx", "2048",
+            ])
+        self.assertEqual(rc_oom, 1)
+        self.assertIn("2,048 tokens", out_oom.getvalue())
+
     def test_core_boundary_validations(self) -> None:
         spec = get_model_preset("qwen2.5-7b")
         with self.assertRaises(ValueError):

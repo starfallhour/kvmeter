@@ -19,6 +19,7 @@ from .core import (
     estimate_budget,
     plan_launch_command,
     solve_max_context,
+    validate_launch_runtime,
 )
 from .inspectors import inspect_config_json, inspect_gguf
 from .presets import MODEL_PRESETS, get_model_preset
@@ -160,6 +161,43 @@ def _attach_launch_command_json(
         payload["launch_command_skipped"] = skip_reason
 
 
+def _resolve_inspect_target(raw_path: str) -> Path:
+    p = Path(raw_path)
+    if p.is_dir():
+        cfg = p / "config.json"
+        if cfg.is_file():
+            return cfg
+        raise ValueError(f"Directory does not contain config.json: {p}")
+    return p
+
+
+def _load_spec_from_file(
+    raw_path: str,
+    quant_arg: str | None,
+    params_b_arg: float | None,
+) -> tuple[ModelSpec, dict, str, Path]:
+    target = _resolve_inspect_target(raw_path)
+    if target.suffix.lower() == ".gguf":
+        if quant_arg is not None:
+            print(
+                "kvmeter: warning: --quant is ignored for .gguf files "
+                "(using actual GGUF file size and metadata).",
+                file=sys.stderr,
+            )
+        if params_b_arg is not None:
+            print(
+                "kvmeter: warning: --params-b is ignored for .gguf files "
+                "(using GGUF metadata or file size).",
+                file=sys.stderr,
+            )
+        spec, info = inspect_gguf(target)
+        quant = info["quant_guess"]
+    else:
+        spec, info = inspect_config_json(target, params_b=params_b_arg)
+        quant = quant_arg or "q4_k_m"
+    return spec, info, quant, target
+
+
 def _default_inspect_model_ref(
     target: Path,
     spec: ModelSpec,
@@ -189,7 +227,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Explicit model path or HuggingFace repo ID for --cmd output.")
 
     p_max = sub.add_parser("max-ctx", help="Solve the maximum safe context length that fits in VRAM.")
-    _add_common_args(p_max)
+    _add_common_args(p_max, quant_default=None)
+    p_max.add_argument("--file", default=None,
+                       help="Inspect a local .gguf file, config.json, or model directory instead of --model.")
     p_max.add_argument("--max-search-ctx", type=int, default=1_048_576)
     p_max.add_argument("--step", type=int, default=512)
     p_max.add_argument("--ignore-model-ctx", action="store_true",
@@ -198,8 +238,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_max.add_argument("--model-ref", default=None,
                        help="Explicit model path or HuggingFace repo ID for --cmd output.")
 
-    p_ins = sub.add_parser("inspect", help="Inspect a local .gguf file or HuggingFace config.json offline.")
-    p_ins.add_argument("path", help="Path to a local .gguf file or config.json.")
+    p_ins = sub.add_parser("inspect", help="Inspect a local .gguf file, config.json, or model directory offline.")
+    p_ins.add_argument("path", help="Path to a local .gguf file, config.json, or model directory.")
     _add_common_args(p_ins, require_model_or_params=False, quant_default=None)
     p_ins.add_argument("--ctx", type=int, default=32768)
     p_ins.add_argument("--params-b", type=float, default=None, help="Optional parameter count override for config.json.")
@@ -265,10 +305,17 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0 if res.fits else 1
 
     if args.command == "max-ctx":
-        spec = _spec_from_args(args)
+        info = None
+        target = None
+        if args.file:
+            spec, info, quant, target = _load_spec_from_file(args.file, args.quant, args.params_b)
+            spec = _apply_spec_overrides(spec, args)
+        else:
+            spec = _spec_from_args(args)
+            quant = args.quant or "q4_k_m"
         out = solve_max_context(
             spec,
-            quant=args.quant,
+            quant=quant,
             kv_k_dtype=args.kv_k,
             kv_v_dtype=args.kv_v,
             batch_size=args.batch_size,
@@ -283,14 +330,23 @@ def _dispatch(args: argparse.Namespace) -> int:
             step=args.step,
             respect_model_limit=not args.ignore_model_ctx,
         )
-        model_ref = args.model_ref or ""
+        if args.cmd:
+            validate_launch_runtime(BudgetResult(**out["budget"]), args.cmd)
+        model_ref = args.model_ref or (
+            _default_inspect_model_ref(target, spec, info, args.cmd)
+            if (target is not None and info is not None)
+            else ""
+        )
         if args.json:
+            if info is not None:
+                out["inspected"] = info
             if args.cmd and out["fits_minimum"]:
                 _attach_launch_command_json(out, BudgetResult(**out["budget"]), args.cmd, model_ref=model_ref)
             print(json.dumps(out, indent=2))
             return 0 if out["fits_minimum"] else 1
         if not out["fits_minimum"]:
-            print(f"OOM even at minimum context ({args.step} tokens). Try --moe-offload or lower --quant.")
+            min_ctx = out["budget"]["ctx"]
+            print(f"OOM even at minimum context ({min_ctx:,} tokens). Try --moe-offload or lower --quant.")
             return 1
         cap_note = ""
         if out.get("capped_at_model_limit"):
@@ -308,19 +364,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "inspect":
-        target = Path(args.path)
-        if target.suffix.lower() == ".gguf":
-            if args.quant is not None:
-                print(
-                    "kvmeter: warning: --quant is ignored for .gguf files "
-                    "(using actual GGUF file size and metadata).",
-                    file=sys.stderr,
-                )
-            spec, info = inspect_gguf(target)
-            quant = info["quant_guess"]
-        else:
-            spec, info = inspect_config_json(target, params_b=args.params_b)
-            quant = args.quant or "q4_k_m"
+        spec, info, quant, target = _load_spec_from_file(args.path, args.quant, args.params_b)
         spec = _apply_spec_overrides(spec, args)
         res = estimate_budget(
             spec,

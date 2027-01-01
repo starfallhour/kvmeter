@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -160,6 +161,7 @@ def _skip_or_read_gguf_value(
     vtype: int,
     keep_arrays: bool = False,
     file_size: int | None = None,
+    _depth: int = 0,
 ) -> Any:
     if vtype in _SCALAR_FMTS:
         fmt, size = _SCALAR_FMTS[vtype]
@@ -167,8 +169,10 @@ def _skip_or_read_gguf_value(
     if vtype == _TYPE_STRING:
         return _read_gguf_string(fp)
     if vtype == _TYPE_ARRAY:
+        if _depth > 8:
+            raise ValueError("GGUF metadata array nesting exceeds maximum depth.")
         elem_type, count = struct.unpack("<IQ", _read_exact(fp, 12))
-        if elem_type in _SCALAR_FMTS and not keep_arrays:
+        if elem_type in _SCALAR_FMTS and (not keep_arrays or count > 4096):
             _, size = _SCALAR_FMTS[elem_type]
             skip_bytes = size * count
             if file_size is not None and fp.tell() + skip_bytes > file_size:
@@ -178,10 +182,14 @@ def _skip_or_read_gguf_value(
         if count > 4096 and not keep_arrays:
             # Skip large string arrays (e.g. tokenizer vocab) cleanly without storing in RAM
             for _ in range(count):
-                _skip_or_read_gguf_value(fp, elem_type, keep_arrays=False, file_size=file_size)
+                _skip_or_read_gguf_value(
+                    fp, elem_type, keep_arrays=False, file_size=file_size, _depth=_depth + 1
+                )
             return f"<array len={count}>"
         return [
-            _skip_or_read_gguf_value(fp, elem_type, keep_arrays=keep_arrays, file_size=file_size)
+            _skip_or_read_gguf_value(
+                fp, elem_type, keep_arrays=keep_arrays, file_size=file_size, _depth=_depth + 1
+            )
             for _ in range(count)
         ]
     raise ValueError(f"Unsupported GGUF metadata type id: {vtype}")
@@ -198,6 +206,8 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
         version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(fp, 20))
         if version not in (2, 3):
             raise ValueError(f"Unsupported GGUF version {version} (expected 2 or 3).")
+        if kv_count > 1_000_000:
+            raise ValueError(f"Unreasonable GGUF metadata entry count: {kv_count}")
 
         meta: dict[str, Any] = {
             "_gguf_version": version,
@@ -217,8 +227,11 @@ def _resolve_gguf_shards(path: Path, meta: dict[str, Any]) -> tuple[list[Path], 
     """Discover and validate all shards belonging to a split GGUF model."""
     match = _SPLIT_GGUF_RE.match(path.name)
     meta_count = _opt_int(meta, "split.count")
+    meta_no = _opt_int(meta, "split.no")
     if meta_count is not None and meta_count < 1:
         raise ValueError(f"Invalid split.count metadata ({meta_count}) in: {path}")
+    if meta_no is not None and meta_no < 0:
+        raise ValueError(f"Invalid split.no metadata ({meta_no}) in: {path}")
 
     if match:
         shard_no = int(match.group("no"))
@@ -229,6 +242,11 @@ def _resolve_gguf_shards(path: Path, meta: dict[str, Any]) -> tuple[list[Path], 
             raise ValueError(
                 f"Split GGUF count mismatch for {path.name}: filename says {shard_count}, "
                 f"metadata split.count says {meta_count}."
+            )
+        if meta_no is not None and meta_no != shard_no - 1:
+            raise ValueError(
+                f"Split GGUF index mismatch for {path.name}: filename says shard {shard_no}, "
+                f"metadata split.no says {meta_no} (expected {shard_no - 1})."
             )
         prefix = match.group("prefix")
         ext = match.group("ext")
@@ -545,19 +563,38 @@ def inspect_config_json(path: str | Path, params_b: float | None = None) -> tupl
             arch = "gqa" if kv_heads < attn_heads else "mha"
 
     # Approximate parameter count if not supplied
-    if params_b is None:
+    if params_b is not None:
+        if not math.isfinite(params_b) or params_b <= 0:
+            raise ValueError("params_b must be a finite positive number.")
+    else:
         inter = _req_int(text_cfg, ("intermediate_size",), hidden * 4)
         vocab = _req_int(text_cfg, ("vocab_size",), 32000)
         moe_inter = _req_int(text_cfg, ("moe_intermediate_size",), inter)
+        shared_inter = _opt_int(text_cfg, "shared_expert_intermediate_size")
+        if shared_inter is not None and shared_inter < 0:
+            raise ValueError("shared_expert_intermediate_size must be non-negative.")
+        dense_prefix = _req_int(text_cfg, ("first_k_dense_replace",), 0)
+        if dense_prefix < 0:
+            raise ValueError("first_k_dense_replace must be non-negative.")
+
+        dense_ffn = 3 * hidden * inter
         if num_experts > 1:
-            ffn_params = 3 * hidden * moe_inter * num_experts
+            moe_ffn = 3 * hidden * moe_inter * num_experts
             if shared_experts > 0:
-                ffn_params += 3 * hidden * moe_inter * shared_experts
+                s_inter = shared_inter if (shared_inter is not None and shared_inter > 0) else moe_inter
+                moe_ffn += 3 * hidden * s_inter * shared_experts
+            elif shared_inter is not None and shared_inter > 0:
+                moe_ffn += 3 * hidden * shared_inter
+            dense_layers = min(layers, dense_prefix)
+            moe_layers = layers - dense_layers
+            total_ffn_params = dense_layers * dense_ffn + moe_layers * moe_ffn
         else:
-            ffn_params = 3 * hidden * inter
+            total_ffn_params = layers * dense_ffn
+
         q_dim = (attn_heads * head_dim) if attn_heads > 0 else hidden
         attn_params = 2 * hidden * q_dim + 2 * hidden * (kv_heads * head_dim)
-        total_params = layers * (attn_params + ffn_params) + 2 * vocab * hidden
+        embed_mult = 1 if text_cfg.get("tie_word_embeddings") is True else 2
+        total_params = layers * attn_params + total_ffn_params + embed_mult * vocab * hidden
         params_b = round(total_params / 1e9, 2)
 
     active_params_b = None

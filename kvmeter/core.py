@@ -125,6 +125,11 @@ class BudgetResult:
         return asdict(self)
 
 
+def _check_finite(value: float, name: str) -> None:
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite.")
+
+
 def _resolve_gpu_budget(
     profile: str,
     vram_gb: float | None,
@@ -202,6 +207,19 @@ def estimate_budget(
     moe_resident_mult: float = 1.15,
 ) -> BudgetResult:
     """Estimate VRAM & RAM usage for weights, KV cache, linear states, and runtime overhead."""
+    _check_finite(spec.params_b, "params_b")
+    _check_finite(spec.linear_state_mb_per_layer, "linear_state_mb_per_layer")
+    _check_finite(non_layer_fraction, "non_layer_fraction")
+    _check_finite(moe_resident_mult, "moe_resident_mult")
+    if spec.active_params_b is not None:
+        _check_finite(spec.active_params_b, "active_params_b")
+    if spec.weight_file_gib is not None:
+        _check_finite(spec.weight_file_gib, "weight_file_gib")
+    if vram_gb is not None:
+        _check_finite(vram_gb, "vram_gb")
+    if overhead_gb is not None:
+        _check_finite(overhead_gb, "overhead_gb")
+
     if spec.params_b <= 0 or spec.layers <= 0 or ctx <= 0 or batch_size <= 0:
         raise ValueError("params_b, layers, ctx, and batch_size must be positive.")
     if spec.kv_heads < 0:
@@ -254,6 +272,18 @@ def estimate_budget(
             raise ValueError("head_dim must be positive when kv_heads > 0.")
         if spec.v_head_dim == 0:
             raise ValueError("v_head_dim must be positive when kv_heads > 0.")
+    if arch_key == "hybrid":
+        if spec.full_attn_layers is not None:
+            if spec.full_attn_layers + spec.swa_layers + spec.linear_attn_layers > spec.layers:
+                raise ValueError(
+                    "hybrid layer counts (full_attn_layers + swa_layers + linear_attn_layers) "
+                    f"exceed total layers ({spec.layers})."
+                )
+        elif spec.swa_layers + spec.linear_attn_layers > spec.layers:
+            raise ValueError(
+                "hybrid layer counts (swa_layers + linear_attn_layers) "
+                f"exceed total layers ({spec.layers})."
+            )
 
     vram_limit, overhead, prof_label = _resolve_gpu_budget(profile, vram_gb, overhead_gb)
     if vram_limit <= 0:
@@ -479,15 +509,20 @@ def format_launch_command(result: BudgetResult, runtime: str = "llama", model_re
             parts.append("-ot 'exps=CPU'")
         return " ".join(parts)
 
+    if result.vram_limit_gib <= 0:
+        raise ValueError("vram_limit_gib must be positive.")
     util = min(0.95, max(0.5, round((result.total_vram_gib / result.vram_limit_gib) + 0.03, 2)))
     kv_flag = "fp8" if result.kv_k_dtype == "fp8" else "auto"
     vllm_ref = shlex.quote(model_ref or result.model)
-    return (
-        f"vllm serve {vllm_ref} "
-        f"--max-model-len {result.ctx} "
-        f"--kv-cache-dtype {kv_flag} "
-        f"--gpu-memory-utilization {util}"
-    )
+    parts = [
+        f"vllm serve {vllm_ref}",
+        f"--max-model-len {result.ctx}",
+        f"--kv-cache-dtype {kv_flag}",
+        f"--gpu-memory-utilization {util}",
+    ]
+    if result.batch_size > 1:
+        parts.append(f"--max-num-seqs {result.batch_size}")
+    return " ".join(parts)
 
 
 def plan_launch_command(
@@ -497,6 +532,17 @@ def plan_launch_command(
 ) -> tuple[str | None, str | None, list[str]]:
     """Return (command, skip_reason, warnings) for the requested inference runtime."""
     rt = validate_launch_runtime(result, runtime)
+    if rt == "vllm" and (
+        result.gpu_layers < result.layers
+        or result.moe_offload
+        or result.weights_ram_gib > 0
+        or result.kv_cache_ram_gib > 0
+    ):
+        return (
+            None,
+            "vLLM does not support partial --gpu-layers or --moe-offload CPU offloading",
+            [],
+        )
     if rt == "vllm" and not result.fits:
         return (
             None,

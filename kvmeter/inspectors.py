@@ -26,6 +26,14 @@ _ARCH_SWA_PATTERN_DEFAULTS: dict[str, int] = {
     "cohere2": 4,
 }
 
+# Architectures whose interleaved SWA pattern starts with a full-attention layer at index 0
+_ARCH_SWA_DENSE_FIRST: frozenset[str] = frozenset({
+    "gpt-oss",
+    "smollm3",
+    "hunyuan",
+    "jamba",
+})
+
 # GGUF metadata value type IDs (spec v2/v3)
 _SCALAR_FMTS: dict[int, tuple[str, int]] = {
     0: ("<B", 1),   # UINT8
@@ -102,6 +110,7 @@ def _swa_split_from_pattern(
     pattern: Any,
     layers: int,
     linear_mask: list[bool] | None = None,
+    dense_first: bool = False,
 ) -> tuple[int, int] | None:
     """Return (full_layers, swa_layers) for a sliding-window pattern list or stride int."""
     if pattern is None:
@@ -127,7 +136,7 @@ def _swa_split_from_pattern(
     if stride <= 0:
         raise ValueError(f"sliding_window_pattern must be positive, got {stride}.")
     non_linear = sum(1 for is_lin in linear_mask if not is_lin) if linear_mask else layers
-    full_n = non_linear // stride
+    full_n = (non_linear + stride - 1) // stride if dense_first else non_linear // stride
     swa_n = non_linear - full_n
     return full_n, swa_n
 
@@ -291,6 +300,29 @@ def inspect_gguf(path: str | Path) -> tuple[ModelSpec, dict[str, Any]]:
         if kv_heads < 0:
             raise ValueError("GGUF attention.head_count_kv must be non-negative.")
 
+    # Detect hybrid linear/recurrent layers stored via recurrent_layers or full_attention_interval
+    if linear_mask is None:
+        recurrent_raw = meta.get(f"{arch_prefix}.attention.recurrent_layers")
+        if isinstance(recurrent_raw, list):
+            if len(recurrent_raw) != layers:
+                raise ValueError(
+                    f"GGUF recurrent_layers length ({len(recurrent_raw)}) does not match block_count ({layers})."
+                )
+            linear_mask = [bool(x) for x in recurrent_raw]
+            linear_layers = sum(linear_mask)
+            full_layers = layers - linear_layers
+        else:
+            full_interval = _opt_int(meta, f"{arch_prefix}.full_attention_interval")
+            if full_interval is not None:
+                if full_interval <= 0:
+                    raise ValueError(
+                        f"GGUF full_attention_interval must be positive, got {full_interval}."
+                    )
+                if full_interval > 1:
+                    linear_mask = [((i + 1) % full_interval != 0) for i in range(layers)]
+                    linear_layers = sum(linear_mask)
+                    full_layers = layers - linear_layers
+
     default_head_dim = emb // attn_heads if attn_heads > 0 else 0
     head_dim = _req_int(meta, (f"{arch_prefix}.attention.key_length",), default_head_dim)
     v_head_dim = _req_int(meta, (f"{arch_prefix}.attention.value_length",), head_dim)
@@ -321,7 +353,12 @@ def inspect_gguf(path: str | Path) -> tuple[ModelSpec, dict[str, Any]]:
         raw_pattern = meta.get(f"{arch_prefix}.attention.sliding_window_pattern")
         if raw_pattern is None:
             raw_pattern = _ARCH_SWA_PATTERN_DEFAULTS.get(arch_prefix.lower())
-        split = _swa_split_from_pattern(raw_pattern, layers, linear_mask=linear_mask)
+        split = _swa_split_from_pattern(
+            raw_pattern,
+            layers,
+            linear_mask=linear_mask,
+            dense_first=(arch_prefix.lower() in _ARCH_SWA_DENSE_FIRST),
+        )
         if split is not None:
             full_layers, swa_layers = split
         else:
@@ -470,7 +507,11 @@ def inspect_config_json(path: str | Path, params_b: float | None = None) -> tupl
         if raw_pattern is None and max_win_layers is None:
             raw_pattern = _ARCH_SWA_PATTERN_DEFAULTS.get(model_type.lower())
         if raw_pattern is not None:
-            split = _swa_split_from_pattern(raw_pattern, layers)
+            split = _swa_split_from_pattern(
+                raw_pattern,
+                layers,
+                dense_first=(model_type.lower() in _ARCH_SWA_DENSE_FIRST),
+            )
             assert split is not None
             full_layers, swa_layers = split
         elif max_win_layers is not None:
@@ -490,7 +531,18 @@ def inspect_config_json(path: str | Path, params_b: float | None = None) -> tupl
             arch = "gqa" if kv_heads < attn_heads else "mha"
             sliding_window = None
     else:
-        arch = "gqa" if kv_heads < attn_heads else "mha"
+        full_interval = _opt_int(text_cfg, "full_attention_interval")
+        if full_interval is not None:
+            if full_interval <= 0:
+                raise ValueError(f"full_attention_interval must be positive, got {full_interval}.")
+            if full_interval > 1:
+                full_layers = layers // full_interval
+                linear_layers = layers - full_layers
+                arch = "hybrid"
+            else:
+                arch = "gqa" if kv_heads < attn_heads else "mha"
+        else:
+            arch = "gqa" if kv_heads < attn_heads else "mha"
 
     # Approximate parameter count if not supplied
     if params_b is None:

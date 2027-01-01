@@ -775,6 +775,108 @@ class KvMeterCliTests(unittest.TestCase):
             parsed = json.loads(out_buf.getvalue())
             self.assertEqual(parsed["budget"]["quant"], "q4_k_m")
 
+    def test_recurrent_layers_full_attention_interval_and_dense_first_swa(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # 1. GGUF with scalar head_count_kv + recurrent_layers boolean array (41L: 30 True, 11 False)
+            rec_flags = [False if ((i + 1) % 4 == 0 or i == 40) else True for i in range(41)]
+            rec_arr = struct.pack("<IQ41?", 7, 41, *rec_flags)
+            p_rec = d / "qwen4-rec.gguf"
+            _build_synthetic_gguf(
+                p_rec,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("qwen4exp")),
+                    ("general.parameter_count", 10, struct.pack("<Q", 35_000_000_000)),
+                    ("qwen4exp.block_count", 4, struct.pack("<I", 41)),
+                    ("qwen4exp.embedding_length", 4, struct.pack("<I", 2048)),
+                    ("qwen4exp.attention.head_count", 4, struct.pack("<I", 16)),
+                    ("qwen4exp.attention.head_count_kv", 4, struct.pack("<I", 2)),
+                    ("qwen4exp.attention.key_length", 4, struct.pack("<I", 256)),
+                    ("qwen4exp.attention.recurrent_layers", 9, rec_arr),
+                    ("qwen4exp.full_attention_interval", 4, struct.pack("<I", 4)),
+                ],
+            )
+            spec_rec, _ = inspect_gguf(p_rec)
+            self.assertEqual(spec_rec.arch, "hybrid")
+            self.assertEqual(spec_rec.linear_attn_layers, 30)
+            self.assertEqual(spec_rec.full_attn_layers, 11)
+
+            # 2. GGUF with scalar head_count_kv + full_attention_interval=4 (32L: 24 linear, 8 full)
+            p_int = d / "qwen35-int.gguf"
+            _build_synthetic_gguf(
+                p_int,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("qwen35")),
+                    ("general.parameter_count", 10, struct.pack("<Q", 9_000_000_000)),
+                    ("qwen35.block_count", 4, struct.pack("<I", 32)),
+                    ("qwen35.embedding_length", 4, struct.pack("<I", 4096)),
+                    ("qwen35.attention.head_count", 4, struct.pack("<I", 16)),
+                    ("qwen35.attention.head_count_kv", 4, struct.pack("<I", 4)),
+                    ("qwen35.attention.key_length", 4, struct.pack("<I", 256)),
+                    ("qwen35.full_attention_interval", 4, struct.pack("<I", 4)),
+                ],
+            )
+            spec_int, _ = inspect_gguf(p_int)
+            self.assertEqual(spec_int.arch, "hybrid")
+            self.assertEqual(spec_int.linear_attn_layers, 24)
+            self.assertEqual(spec_int.full_attn_layers, 8)
+
+            # 3. config.json with full_attention_interval=4 (32L: 24 linear, 8 full)
+            p_cfg = d / "qwen35.json"
+            p_cfg.write_text(
+                json.dumps({
+                    "model_type": "qwen35",
+                    "num_hidden_layers": 32,
+                    "hidden_size": 4096,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 4,
+                    "head_dim": 256,
+                    "full_attention_interval": 4,
+                }),
+                encoding="utf-8",
+            )
+            spec_cfg, _ = inspect_config_json(p_cfg, params_b=9.0)
+            self.assertEqual(spec_cfg.arch, "hybrid")
+            self.assertEqual(spec_cfg.linear_attn_layers, 24)
+            self.assertEqual(spec_cfg.full_attn_layers, 8)
+
+            # 4. dense_first SWA stride: gpt-oss (5L, stride 2 -> 3 full, 2 SWA) vs gemma2 (2 full, 3 SWA)
+            p_dense = d / "gptoss.gguf"
+            _build_synthetic_gguf(
+                p_dense,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("gpt-oss")),
+                    ("gpt-oss.block_count", 4, struct.pack("<I", 5)),
+                    ("gpt-oss.embedding_length", 4, struct.pack("<I", 1024)),
+                    ("gpt-oss.attention.head_count", 4, struct.pack("<I", 8)),
+                    ("gpt-oss.attention.head_count_kv", 4, struct.pack("<I", 2)),
+                    ("gpt-oss.attention.sliding_window", 4, struct.pack("<I", 1024)),
+                    ("gpt-oss.attention.sliding_window_pattern", 4, struct.pack("<I", 2)),
+                ],
+            )
+            spec_dense, _ = inspect_gguf(p_dense)
+            self.assertEqual(spec_dense.arch, "hybrid")
+            self.assertEqual(spec_dense.full_attn_layers, 3)
+            self.assertEqual(spec_dense.swa_layers, 2)
+
+            p_gemma2 = d / "gemma2.gguf"
+            _build_synthetic_gguf(
+                p_gemma2,
+                [
+                    ("general.architecture", 8, _pack_gguf_str("gemma2")),
+                    ("gemma2.block_count", 4, struct.pack("<I", 5)),
+                    ("gemma2.embedding_length", 4, struct.pack("<I", 1024)),
+                    ("gemma2.attention.head_count", 4, struct.pack("<I", 8)),
+                    ("gemma2.attention.head_count_kv", 4, struct.pack("<I", 2)),
+                    ("gemma2.attention.sliding_window", 4, struct.pack("<I", 1024)),
+                    ("gemma2.attention.sliding_window_pattern", 4, struct.pack("<I", 2)),
+                ],
+            )
+            spec_gemma2, _ = inspect_gguf(p_gemma2)
+            self.assertEqual(spec_gemma2.arch, "hybrid")
+            self.assertEqual(spec_gemma2.full_attn_layers, 2)
+            self.assertEqual(spec_gemma2.swa_layers, 3)
+
     def test_core_boundary_validations(self) -> None:
         spec = get_model_preset("qwen2.5-7b")
         with self.assertRaises(ValueError):

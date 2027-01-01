@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kvmeter"
-version = "0.1.1"
+version = "0.1.2"
 description = "Zero-dependency LLM VRAM & KV-cache planner with offline GGUF header inspection and hybrid attention support."
 readme = "README.md"
 license = {text = "MIT"}
